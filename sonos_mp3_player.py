@@ -12,7 +12,7 @@ from soco import discover
 PORT = 8765
 selected_file = None
 http_server = None
-sonos_devices = []
+sonos_targets = []
 
 
 class MP3Handler(BaseHTTPRequestHandler):
@@ -111,61 +111,119 @@ def choose_file():
 
 
 def find_sonos():
-    status_label.config(text="Sonos-speakers zoeken...")
+    status_label.config(text="Sonos-speakers en groepen zoeken...")
     play_button.config(state="disabled")
+    search_button.config(state="disabled")
 
     def worker():
-        global sonos_devices
         try:
             found = discover(timeout=5)
-            devices = sorted(found or [], key=lambda d: d.player_name.lower())
-            app.after(0, lambda: update_devices(devices))
+            targets = build_targets(found or [])
+            app.after(0, lambda: update_devices(targets))
         except Exception as exc:
-            app.after(0, lambda: show_error(f"Sonos zoeken is mislukt:\n{exc}"))
+            message = f"Sonos zoeken is mislukt:\n{exc}"
+            app.after(0, lambda: show_error(message))
 
     threading.Thread(target=worker, daemon=True).start()
 
 
-def update_devices(devices):
-    global sonos_devices
-    sonos_devices = devices
-    names = [f"{d.player_name} ({d.ip_address})" for d in devices]
+def build_targets(devices):
+    """List individual speakers and each existing multi-speaker group once."""
+    targets = []
+    groups = {}
+    for device in devices:
+        targets.append({
+            "name": f"Speaker: {device.player_name} ({device.ip_address})",
+            "device": device,
+            "group_id": None,
+        })
+        group = device.group
+        if group is not None and len(group.members) > 1:
+            groups[group.uid] = group
+
+    for group in groups.values():
+        names = sorted((member.player_name for member in group.members), key=str.lower)
+        targets.append({
+            "name": f"Groep: {' + '.join(names)}",
+            "device": group.coordinator,
+            "group_id": group.uid,
+            "members": frozenset(member.ip_address for member in group.members),
+        })
+    return sorted(targets, key=lambda target: target["name"].lower())
+
+
+def resolve_group(target):
+    """Resolve the current group, rejecting an outdated group selection."""
+    group = target["device"].group
+    if group is None:
+        raise ValueError("De Sonos-groep is niet beschikbaar. Zoek opnieuw.")
+    if target["group_id"] is not None and (
+        group.uid != target["group_id"]
+        or frozenset(member.ip_address for member in group.members) != target["members"]
+    ):
+        raise ValueError("De Sonos-groep is gewijzigd. Zoek opnieuw.")
+    return group
+
+
+def update_devices(targets):
+    global sonos_targets
+    sonos_targets = targets
+    names = [target["name"] for target in targets]
     speaker_box["values"] = names
     if names:
         speaker_box.current(0)
-        status_label.config(text=f"{len(names)} Sonos-speaker(s) gevonden.")
+        selected_speaker_changed()
     else:
+        speaker_box.set("")
         status_label.config(
             text="Geen Sonos gevonden. Controleer of pc en Sonos op hetzelfde netwerk zitten."
         )
     play_button.config(state="normal")
+    search_button.config(state="normal")
 
 
 def show_error(message):
     play_button.config(state="normal")
+    search_button.config(state="normal")
     status_label.config(text="Er is iets misgegaan.")
     messagebox.showerror("Sonos MP3 Player", message)
 
 
 def selected_speaker_changed(event=None):
     index = speaker_box.current()
-    if index < 0 or index >= len(sonos_devices):
+    if index < 0 or index >= len(sonos_targets):
         return
 
+    target = sonos_targets[index]
     status_label.config(text="Volume ophalen...")
     def worker():
         try:
-            volume = sonos_devices[index].volume
-            app.after(0, lambda: set_volume_slider(volume))
+            volume = (resolve_group(target).volume if target["group_id"] is not None
+                      else target["device"].volume)
+            app.after(0, lambda: set_volume_slider(volume, target))
         except Exception as exc:
-            app.after(0, lambda: status_label.config(text=f"Volume ophalen mislukt: {exc}"))
+            message = f"Volume ophalen mislukt: {exc}"
+            app.after(0, lambda: set_target_status(target, message))
 
     threading.Thread(target=worker, daemon=True).start()
 
 
-def set_volume_slider(volume):
+def target_is_selected(target):
+    index = speaker_box.current()
+    return 0 <= index < len(sonos_targets) and sonos_targets[index] is target
+
+
+def set_target_status(target, message):
+    if target_is_selected(target):
+        status_label.config(text=message)
+
+
+def set_volume_slider(volume, target):
+    if not target_is_selected(target):
+        return
     volume_slider.set(volume)
     volume_value.config(text=f"{int(float(volume))}%")
+    status_label.config(text=f"Geselecteerd: {target['name']}.")
 
 
 def volume_changed(value):
@@ -174,19 +232,24 @@ def volume_changed(value):
 
 def apply_volume(event=None):
     index = speaker_box.current()
-    if index < 0 or index >= len(sonos_devices):
+    if index < 0 or index >= len(sonos_targets):
         return
 
     volume = int(float(volume_slider.get()))
-    device = sonos_devices[index]
+    target = sonos_targets[index]
     status_label.config(text=f"Volume instellen op {volume}%...")
 
     def worker():
         try:
-            device.volume = volume
-            app.after(0, lambda: status_label.config(text=f"Volume ingesteld op {volume}% op {device.player_name}."))
+            if target["group_id"] is not None:
+                resolve_group(target).volume = volume
+            else:
+                target["device"].volume = volume
+            message = f"Volume ingesteld op {volume}% voor {target['name']}."
+            app.after(0, lambda: set_target_status(target, message))
         except Exception as exc:
-            app.after(0, lambda: status_label.config(text=f"Volume instellen mislukt: {exc}"))
+            message = f"Volume instellen mislukt: {exc}"
+            app.after(0, lambda: set_target_status(target, message))
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -196,10 +259,12 @@ def play_mp3():
         messagebox.showinfo("Sonos MP3 Player", "Kies eerst een MP3-bestand.")
         return
     index = speaker_box.current()
-    if index < 0 or index >= len(sonos_devices):
-        messagebox.showinfo("Sonos MP3 Player", "Zoek eerst Sonos-speakers en selecteer er één.")
+    if index < 0 or index >= len(sonos_targets):
+        messagebox.showinfo("Sonos MP3 Player", "Zoek eerst Sonos-speakers en selecteer een speaker of groep.")
         return
 
+    target = sonos_targets[index]
+    audio_file = selected_file
     play_button.config(state="disabled")
     status_label.config(text="Afspelen starten...")
 
@@ -208,18 +273,19 @@ def play_mp3():
             start_server()
             ip = get_lan_ip()
             url = f"http://{ip}:{PORT}/audio.mp3"
-            device = sonos_devices[index]
+            device = resolve_group(target).coordinator
             device.play_uri(
                 url,
-                title=selected_file.stem,
+                title=audio_file.stem,
                 mime_type="audio/mpeg"
             )
-            app.after(0, lambda: playback_started(device.player_name))
+            app.after(0, lambda: playback_started(target["name"]))
         except Exception as exc:
-            app.after(0, lambda: show_error(
+            message = (
                 f"Afspelen starten is mislukt:\n{exc}\n\n"
                 "Controleer ook of Windows Firewall Python toegang tot het privénetwerk geeft."
-            ))
+            )
+            app.after(0, lambda: show_error(message))
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -244,12 +310,14 @@ file_label = ttk.Label(file_row, text="Nog geen bestand gekozen", width=48)
 file_label.pack(side="left", fill="x", expand=True)
 ttk.Button(file_row, text="Kies MP3...", command=choose_file).pack(side="right", padx=(8, 0))
 
-ttk.Label(main, text="Sonos-speaker").pack(anchor="w")
+ttk.Label(main, text="Sonos-speaker of bestaande groep").pack(anchor="w")
 speaker_row = ttk.Frame(main)
 speaker_row.pack(fill="x", pady=(4, 12))
 speaker_box = ttk.Combobox(speaker_row, state="readonly", width=42)
 speaker_box.pack(side="left", fill="x", expand=True)
-ttk.Button(speaker_row, text="Zoeken", command=find_sonos).pack(side="right", padx=(8, 0))
+speaker_box.bind("<<ComboboxSelected>>", selected_speaker_changed)
+search_button = ttk.Button(speaker_row, text="Zoeken", command=find_sonos)
+search_button.pack(side="right", padx=(8, 0))
 
 volume_row = ttk.Frame(main)
 volume_row.pack(fill="x", pady=(0, 10))
@@ -265,7 +333,7 @@ volume_value.pack(side="right")
 play_button = ttk.Button(main, text="Afspelen", command=play_mp3)
 play_button.pack(anchor="w", pady=(2, 12))
 
-status_label = ttk.Label(main, text="Kies een MP3 en zoek je Sonos-speaker.", wraplength=500)
+status_label = ttk.Label(main, text="Kies een MP3 en zoek je Sonos-speaker of groep.", wraplength=500)
 status_label.pack(anchor="w")
 
 app.mainloop()
