@@ -1,22 +1,23 @@
 import socket
 import threading
 import tkinter as tk
+from uuid import uuid4
 from tkinter import filedialog, messagebox, ttk
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
 
 from soco import discover
 
 
 PORT = 8765
-selected_file = None
+selected_files = ()
+served_files = {}
 http_server = None
 sonos_targets = []
 
 
 class MP3Handler(BaseHTTPRequestHandler):
-    """Serve only the one MP3 selected in the app."""
+    """Serve only files explicitly added by the app."""
 
     def do_GET(self):
         self._send_file()
@@ -25,12 +26,13 @@ class MP3Handler(BaseHTTPRequestHandler):
         self._send_file(head_only=True)
 
     def _send_file(self, head_only=False):
-        if self.path.split("?", 1)[0] != "/audio.mp3" or selected_file is None:
+        audio_file = served_files.get(self.path.split("?", 1)[0])
+        if audio_file is None:
             self.send_error(404)
             return
 
         try:
-            file_size = selected_file.stat().st_size
+            file_size = audio_file.stat().st_size
             start, end = 0, file_size - 1
             range_header = self.headers.get("Range")
 
@@ -64,7 +66,7 @@ class MP3Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
             if not head_only:
-                with selected_file.open("rb") as audio:
+                with audio_file.open("rb") as audio:
                     audio.seek(start)
                     remaining = end - start + 1
                     while remaining:
@@ -99,15 +101,37 @@ def start_server():
 
 
 def choose_file():
-    global selected_file
+    global selected_files
     filename = filedialog.askopenfilename(
         title="Kies een MP3-bestand",
         filetypes=[("MP3-bestanden", "*.mp3"), ("Alle bestanden", "*.*")]
     )
     if filename:
-        selected_file = Path(filename)
-        file_label.config(text=str(selected_file), foreground="black")
+        selected_files = (Path(filename),)
+        file_label.config(text=filename, foreground="black")
         status_label.config(text="MP3-bestand geselecteerd.")
+
+
+def choose_folder():
+    global selected_files
+    folder = filedialog.askdirectory(title="Kies een map met MP3-bestanden")
+    if not folder:
+        return
+    try:
+        files = sorted(
+            (path for path in Path(folder).iterdir()
+             if path.is_file() and path.suffix.lower() == ".mp3"),
+            key=lambda path: (path.name.casefold(), path.name),
+        )
+    except OSError as exc:
+        messagebox.showerror("Sonos MP3 Player", f"Map lezen is mislukt:\n{exc}")
+        return
+    if not files:
+        messagebox.showinfo("Sonos MP3 Player", "Deze map bevat geen MP3-bestanden.")
+        return
+    selected_files = tuple(files)
+    file_label.config(text=f"{folder} ({len(files)} MP3-bestanden)", foreground="black")
+    status_label.config(text=f"{len(files)} MP3-bestand(en) geselecteerd, op bestandsnaam gesorteerd.")
 
 
 def find_sonos():
@@ -255,8 +279,8 @@ def apply_volume(event=None):
 
 
 def play_mp3():
-    if selected_file is None:
-        messagebox.showinfo("Sonos MP3 Player", "Kies eerst een MP3-bestand.")
+    if not selected_files:
+        messagebox.showinfo("Sonos MP3 Player", "Kies eerst een MP3-bestand of een map.")
         return
     index = speaker_box.current()
     if index < 0 or index >= len(sonos_targets):
@@ -264,21 +288,34 @@ def play_mp3():
         return
 
     target = sonos_targets[index]
-    audio_file = selected_file
+    audio_files = selected_files
     play_button.config(state="disabled")
+    search_button.config(state="disabled")
     status_label.config(text="Afspelen starten...")
 
     def worker():
         try:
             start_server()
             ip = get_lan_ip()
-            url = f"http://{ip}:{PORT}/audio.mp3"
             device = resolve_group(target).coordinator
-            device.play_uri(
-                url,
-                title=audio_file.stem,
-                mime_type="audio/mpeg"
-            )
+            tracks = []
+            for audio_file in audio_files:
+                path = f"/audio/{uuid4().hex}.mp3"
+                served_files[path] = audio_file
+                tracks.append((audio_file, f"http://{ip}:{PORT}{path}"))
+            if len(tracks) == 1:
+                audio_file, url = tracks[0]
+                device.play_uri(url, title=audio_file.stem, mime_type="audio/mpeg")
+            else:
+                first_position = None
+                for audio_file, url in tracks:
+                    position = device.add_uri_to_queue(
+                        url, title=audio_file.stem, mime_type="audio/mpeg"
+                    )
+                    if first_position is None:
+                        first_position = position
+                device.play_mode = "NORMAL"
+                device.play_from_queue(first_position - 1)
             app.after(0, lambda: playback_started(target["name"]))
         except Exception as exc:
             message = (
@@ -292,23 +329,25 @@ def play_mp3():
 
 def playback_started(name):
     play_button.config(state="normal")
+    search_button.config(state="normal")
     status_label.config(text=f"Afspelen gestart op {name}.")
 
 
 app = tk.Tk()
 app.title("Sonos MP3 Player")
 app.resizable(False, False)
-app.geometry("540x290")
+app.geometry("540x320")
 
 main = ttk.Frame(app, padding=16)
 main.pack(fill="both", expand=True)
 
-ttk.Label(main, text="MP3-bestand").pack(anchor="w")
+ttk.Label(main, text="MP3-bestand of map").pack(anchor="w")
 file_row = ttk.Frame(main)
-file_row.pack(fill="x", pady=(4, 12))
-file_label = ttk.Label(file_row, text="Nog geen bestand gekozen", width=48)
-file_label.pack(side="left", fill="x", expand=True)
-ttk.Button(file_row, text="Kies MP3...", command=choose_file).pack(side="right", padx=(8, 0))
+file_row.pack(fill="x", pady=(4, 4))
+ttk.Button(file_row, text="Kies MP3...", command=choose_file).pack(side="left")
+ttk.Button(file_row, text="Kies map...", command=choose_folder).pack(side="left", padx=(8, 0))
+file_label = ttk.Label(main, text="Nog geen bestand of map gekozen", width=65)
+file_label.pack(fill="x", pady=(0, 12))
 
 ttk.Label(main, text="Sonos-speaker of bestaande groep").pack(anchor="w")
 speaker_row = ttk.Frame(main)
@@ -322,18 +361,18 @@ search_button.pack(side="right", padx=(8, 0))
 volume_row = ttk.Frame(main)
 volume_row.pack(fill="x", pady=(0, 10))
 ttk.Label(volume_row, text="Volume").pack(side="left")
+volume_value = ttk.Label(volume_row, text="20%", width=5, anchor="e")
 volume_slider = ttk.Scale(volume_row, from_=0, to=100, orient="horizontal",
                           command=volume_changed)
 volume_slider.set(20)
 volume_slider.pack(side="left", fill="x", expand=True, padx=10)
 volume_slider.bind("<ButtonRelease-1>", apply_volume)
-volume_value = ttk.Label(volume_row, text="20%", width=5, anchor="e")
 volume_value.pack(side="right")
 
 play_button = ttk.Button(main, text="Afspelen", command=play_mp3)
 play_button.pack(anchor="w", pady=(2, 12))
 
-status_label = ttk.Label(main, text="Kies een MP3 en zoek je Sonos-speaker of groep.", wraplength=500)
+status_label = ttk.Label(main, text="Kies een MP3 of map en zoek je Sonos-speaker of groep.", wraplength=500)
 status_label.pack(anchor="w")
 
 app.mainloop()
