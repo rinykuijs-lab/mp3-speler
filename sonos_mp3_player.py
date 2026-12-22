@@ -6,6 +6,7 @@ from tkinter import filedialog, messagebox, ttk
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from mutagen import File as MutagenFile
 from soco import discover
 
 
@@ -20,6 +21,8 @@ playlist_target = None
 playback_generation = 0
 playback_active = False
 track_was_playing = False
+selected_metadata = []
+playlist_metadata = []
 
 
 class MP3Handler(BaseHTTPRequestHandler):
@@ -115,6 +118,7 @@ def choose_file():
     if filename:
         selected_files = (Path(filename),)
         file_label.config(text=filename, foreground="black")
+        populate_playlist(selected_files)
         status_label.config(text="MP3-bestand geselecteerd.")
 
 
@@ -137,7 +141,38 @@ def choose_folder():
         return
     selected_files = tuple(files)
     file_label.config(text=f"{folder} ({len(files)} MP3-bestanden)", foreground="black")
+    populate_playlist(selected_files)
     status_label.config(text=f"{len(files)} MP3-bestand(en) geselecteerd, op bestandsnaam gesorteerd.")
+
+
+def get_track_metadata(audio_file):
+    try:
+        audio = MutagenFile(str(audio_file), easy=True)
+        tags = audio.tags if audio is not None else None
+    except Exception:
+        tags = None
+
+    artist = (tags.get("artist", ["Onbekende artiest"])[0] if tags else "Onbekende artiest")
+    title = (tags.get("title", [audio_file.stem])[0] if tags else audio_file.stem)
+    return str(artist).strip() or "Onbekende artiest", str(title).strip() or audio_file.stem
+
+
+def populate_playlist(files):
+    global selected_metadata
+    selected_metadata = [get_track_metadata(audio_file) for audio_file in files]
+    for item in playlist_view.get_children():
+        playlist_view.delete(item)
+    for index, (artist, title) in enumerate(selected_metadata):
+        playlist_view.insert("", "end", iid=str(index), values=(artist, title))
+
+
+def mark_current_track(index):
+    for item in playlist_view.get_children():
+        playlist_view.item(item, tags=())
+    item = str(index)
+    if playlist_view.exists(item):
+        playlist_view.item(item, tags=("current",))
+        playlist_view.see(item)
 
 
 def find_sonos():
@@ -303,6 +338,7 @@ def play_playlist_track(index, generation):
 
     playlist_index = index
     track_was_playing = False
+    mark_current_track(index)
     audio_file = playlist_files[index]
     target = playlist_target
     previous_button.config(state="disabled")
@@ -336,7 +372,8 @@ def track_started(index, generation, audio_file):
     if generation != playback_generation or not playback_active:
         return
     status_label.config(
-        text=f"Nummer {index + 1}/{len(playlist_files)}: {audio_file.name} — {playlist_target['name']}"
+        text=(f"Speelt nu: {playlist_metadata[index][0]} — {playlist_metadata[index][1]} "
+              f"({index + 1}/{len(playlist_files)}) — {playlist_target['name']}")
     )
     previous_button.config(state="normal")
     pause_button.config(state="normal")
@@ -394,6 +431,8 @@ def finish_playlist(message):
     playback_generation += 1
     pause_button.config(text="Pauze")
     set_playback_controls(False)
+    file_button.config(state="normal")
+    folder_button.config(state="normal")
     play_button.config(state="normal")
     status_label.config(text=message)
 
@@ -481,6 +520,8 @@ def stop_playback():
 
 def stop_finished(message):
     play_button.config(state="normal")
+    file_button.config(state="normal")
+    folder_button.config(state="normal")
     status_label.config(text=message)
 
 
@@ -493,20 +534,24 @@ def play_mp3():
         messagebox.showinfo("Sonos MP3 Player", "Zoek eerst Sonos-speakers en selecteer een speaker of groep.")
         return
 
-    global playlist_files, playlist_index, playlist_target, playback_generation, playback_active
+    global playlist_files, playlist_metadata, playlist_index, playlist_target, playback_generation, playback_active
     playlist_files = selected_files
+    playlist_metadata = list(selected_metadata)
     playlist_index = -1
     playlist_target = sonos_targets[index]
     playback_generation += 1
     playback_active = True
+    file_button.config(state="disabled")
+    folder_button.config(state="disabled")
     set_playback_controls(True)
     play_playlist_track(0, playback_generation)
 
 
 app = tk.Tk()
 app.title("Sonos MP3 Player")
-app.resizable(False, False)
-app.geometry("540x360")
+app.resizable(True, True)
+app.geometry("640x600")
+app.minsize(540, 460)
 
 main = ttk.Frame(app, padding=16)
 main.pack(fill="both", expand=True)
@@ -514,10 +559,30 @@ main.pack(fill="both", expand=True)
 ttk.Label(main, text="MP3-bestand of map").pack(anchor="w")
 file_row = ttk.Frame(main)
 file_row.pack(fill="x", pady=(4, 4))
-ttk.Button(file_row, text="Kies MP3...", command=choose_file).pack(side="left")
-ttk.Button(file_row, text="Kies map...", command=choose_folder).pack(side="left", padx=(8, 0))
+file_button = ttk.Button(file_row, text="Kies MP3...", command=choose_file)
+file_button.pack(side="left")
+folder_button = ttk.Button(file_row, text="Kies map...", command=choose_folder)
+folder_button.pack(side="left", padx=(8, 0))
 file_label = ttk.Label(main, text="Nog geen bestand of map gekozen", width=65)
 file_label.pack(fill="x", pady=(0, 12))
+
+ttk.Label(main, text="Afspeellijst").pack(anchor="w")
+playlist_frame = ttk.Frame(main)
+playlist_frame.pack(fill="both", expand=True, pady=(4, 12))
+playlist_view = ttk.Treeview(
+    playlist_frame, columns=("artist", "title"), show="headings", height=8
+)
+playlist_view.heading("artist", text="Artiest")
+playlist_view.heading("title", text="Titel")
+playlist_view.column("artist", width=210, anchor="w")
+playlist_view.column("title", width=340, anchor="w")
+playlist_scrollbar = ttk.Scrollbar(
+    playlist_frame, orient="vertical", command=playlist_view.yview
+)
+playlist_view.configure(yscrollcommand=playlist_scrollbar.set)
+playlist_view.tag_configure("current", background="#d9edf7")
+playlist_view.pack(side="left", fill="both", expand=True)
+playlist_scrollbar.pack(side="right", fill="y")
 
 ttk.Label(main, text="Sonos-speaker of bestaande groep").pack(anchor="w")
 speaker_row = ttk.Frame(main)
