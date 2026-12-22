@@ -198,17 +198,19 @@ def build_targets(devices):
     targets = []
     groups = {}
     for device in devices:
+        if not device.is_visible:
+            continue
         targets.append({
             "name": f"Speaker: {device.player_name} ({device.ip_address})",
             "device": device,
             "group_id": None,
         })
         group = device.group
-        if group is not None and len(group.members) > 1:
+        if group is not None and len(visible_group_members(group)) > 1:
             groups[group.uid] = group
 
     for group in groups.values():
-        names = sorted((member.player_name for member in group.members), key=str.lower)
+        names = [member.player_name for member in visible_group_members(group)]
         targets.append({
             "name": f"Groep: {' + '.join(names)}",
             "device": group.coordinator,
@@ -216,6 +218,14 @@ def build_targets(devices):
             "members": frozenset(member.ip_address for member in group.members),
         })
     return sorted(targets, key=lambda target: target["name"].lower())
+
+
+def visible_group_members(group):
+    """Return rooms, excluding the hidden partner of a bonded stereo pair."""
+    return sorted(
+        (member for member in group.members if member.is_visible),
+        key=lambda member: (member.player_name.casefold(), member.ip_address),
+    )
 
 
 def resolve_group(target):
@@ -261,6 +271,8 @@ def selected_speaker_changed(event=None):
         return
 
     target = sonos_targets[index]
+    member_volume_area.pack_forget()
+    member_volume_controls.clear()
     status_label.config(text="Volume ophalen...")
 
     def worker():
@@ -268,7 +280,8 @@ def selected_speaker_changed(event=None):
             if target["group_id"] is not None:
                 group = resolve_group(target)
                 volume = group.volume
-                member_volumes = [(member, member.volume) for member in group.members]
+                member_volumes = [(member, member.volume)
+                                  for member in visible_group_members(group)]
             else:
                 volume = target["device"].volume
                 member_volumes = []
@@ -314,7 +327,7 @@ def update_volume_controls(volume, target, member_volumes):
         member_volume_area.pack_forget()
         return
 
-    for row_index, (member, member_volume) in enumerate(member_volumes):
+    for member, member_volume in member_volumes:
         ip_address = member.ip_address
         row = ttk.Frame(member_volume_rows)
         row.pack(fill="x", pady=2)
@@ -356,7 +369,8 @@ def apply_member_volume(ip_address):
         try:
             group = resolve_group(target)
             member = next(
-                member for member in group.members if member.ip_address == ip_address
+                member for member in visible_group_members(group)
+                if member.ip_address == ip_address
             )
             member.volume = volume
             message = f"Volume van {member.player_name} ingesteld op {volume}%."
@@ -676,7 +690,7 @@ volume_slider.pack(side="left", fill="x", expand=True, padx=10)
 volume_slider.bind("<ButtonRelease-1>", apply_volume)
 volume_value.pack(side="right")
 
-member_volume_area = ttk.LabelFrame(main, text="Volume per speaker", padding=8)
+member_volume_area = ttk.LabelFrame(main, text="Volume per kamer / stereopaar", padding=8)
 member_volume_rows = ttk.Frame(member_volume_area)
 member_volume_rows.pack(fill="x")
 
