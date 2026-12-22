@@ -14,6 +14,12 @@ selected_files = ()
 served_files = {}
 http_server = None
 sonos_targets = []
+playlist_files = ()
+playlist_index = -1
+playlist_target = None
+playback_generation = 0
+playback_active = False
+track_was_playing = False
 
 
 class MP3Handler(BaseHTTPRequestHandler):
@@ -202,12 +208,12 @@ def update_devices(targets):
         status_label.config(
             text="Geen Sonos gevonden. Controleer of pc en Sonos op hetzelfde netwerk zitten."
         )
-    play_button.config(state="normal")
+    play_button.config(state="disabled" if playback_active else "normal")
     search_button.config(state="normal")
 
 
 def show_error(message):
-    play_button.config(state="normal")
+    play_button.config(state="disabled" if playback_active else "normal")
     search_button.config(state="normal")
     status_label.config(text="Er is iets misgegaan.")
     messagebox.showerror("Sonos MP3 Player", message)
@@ -278,6 +284,206 @@ def apply_volume(event=None):
     threading.Thread(target=worker, daemon=True).start()
 
 
+def get_target_device(target):
+    return resolve_group(target).coordinator
+
+
+def update_player_status(message):
+    if playlist_target is not None:
+        status_label.config(text=message)
+
+
+def play_playlist_track(index, generation):
+    global playlist_index, track_was_playing
+    if generation != playback_generation or not playback_active:
+        return
+    if index < 0 or index >= len(playlist_files):
+        finish_playlist("Afspeellijst afgelopen.")
+        return
+
+    playlist_index = index
+    track_was_playing = False
+    audio_file = playlist_files[index]
+    target = playlist_target
+    previous_button.config(state="disabled")
+    pause_button.config(state="disabled")
+    next_button.config(state="disabled")
+    stop_button.config(state="disabled")
+    status_label.config(text=f"Nummer {index + 1}/{len(playlist_files)} starten: {audio_file.name}")
+
+    def worker():
+        try:
+            start_server()
+            ip = get_lan_ip()
+            device = get_target_device(target)
+            path = f"/audio/{uuid4().hex}.mp3"
+            served_files.clear()
+            served_files[path] = audio_file
+            device.play_uri(
+                f"http://{ip}:{PORT}{path}",
+                title=audio_file.stem,
+                mime_type="audio/mpeg",
+            )
+            app.after(0, lambda: track_started(index, generation, audio_file))
+        except Exception as exc:
+            message = f"Afspelen van {audio_file.name} is mislukt: {exc}"
+            app.after(0, lambda: playback_error(generation, message))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def track_started(index, generation, audio_file):
+    if generation != playback_generation or not playback_active:
+        return
+    status_label.config(
+        text=f"Nummer {index + 1}/{len(playlist_files)}: {audio_file.name} — {playlist_target['name']}"
+    )
+    previous_button.config(state="normal")
+    pause_button.config(state="normal")
+    next_button.config(state="normal")
+    stop_button.config(state="normal")
+    app.after(1500, lambda: poll_playback(generation))
+
+
+def poll_playback(generation):
+    if generation != playback_generation or not playback_active:
+        return
+
+    target = playlist_target
+
+    def worker():
+        try:
+            state = get_target_device(target).get_current_transport_info()["current_transport_state"]
+            app.after(0, lambda: handle_playback_state(generation, state))
+        except Exception:
+            app.after(0, lambda: schedule_playback_poll(generation))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def schedule_playback_poll(generation):
+    if generation == playback_generation and playback_active:
+        app.after(2000, lambda: poll_playback(generation))
+
+
+def handle_playback_state(generation, state):
+    global track_was_playing, playlist_index
+    if generation != playback_generation or not playback_active:
+        return
+
+    if state == "PLAYING":
+        track_was_playing = True
+    elif state == "STOPPED" and track_was_playing:
+        if playlist_index + 1 < len(playlist_files):
+            play_playlist_track(playlist_index + 1, generation)
+            return
+        finish_playlist("Afspeellijst afgelopen.")
+        return
+    schedule_playback_poll(generation)
+
+
+def playback_error(generation, message):
+    if generation != playback_generation:
+        return
+    finish_playlist(message)
+
+
+def finish_playlist(message):
+    global playback_active, playback_generation
+    playback_active = False
+    playback_generation += 1
+    pause_button.config(text="Pauze")
+    set_playback_controls(False)
+    play_button.config(state="normal")
+    status_label.config(text=message)
+
+
+def set_playback_controls(enabled):
+    state = "normal" if enabled else "disabled"
+    previous_button.config(state=state)
+    pause_button.config(state=state)
+    next_button.config(state=state)
+    stop_button.config(state=state)
+    play_button.config(state="disabled" if enabled else "normal")
+
+
+def change_track(direction):
+    if not playback_active:
+        return
+    destination = playlist_index + direction
+    if destination < 0:
+        destination = 0
+    if destination >= len(playlist_files):
+        status_label.config(text="Dit is het laatste nummer.")
+        return
+    play_playlist_track(destination, playback_generation)
+
+
+def toggle_pause():
+    if not playback_active:
+        return
+    target = playlist_target
+    should_pause = pause_button.cget("text") == "Pauze"
+    pause_button.config(state="disabled")
+
+    def worker():
+        try:
+            device = get_target_device(target)
+            if should_pause:
+                device.pause()
+                message = "Afspelen gepauzeerd."
+            else:
+                device.play()
+                message = "Afspelen hervat."
+            app.after(0, lambda: pause_changed(message, should_pause))
+        except Exception as exc:
+            message = f"Pauzeren/hervatten mislukt: {exc}"
+            app.after(0, lambda: pause_failed(message))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def pause_changed(message, is_paused):
+    if not playback_active:
+        return
+    pause_button.config(text="Hervatten" if is_paused else "Pauze", state="normal")
+    status_label.config(text=message)
+
+
+def pause_failed(message):
+    if playback_active:
+        pause_button.config(state="normal")
+        status_label.config(text=message)
+
+
+def stop_playback():
+    global playback_active, playback_generation
+    if not playback_active:
+        return
+    target = playlist_target
+    playback_active = False
+    playback_generation += 1
+    set_playback_controls(False)
+    play_button.config(state="disabled")
+    pause_button.config(text="Pauze")
+    status_label.config(text="Afspelen stoppen...")
+
+    def worker():
+        try:
+            get_target_device(target).stop()
+            message = "Afspelen gestopt."
+        except Exception as exc:
+            message = f"Stoppen mislukt: {exc}"
+        app.after(0, lambda: stop_finished(message))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def stop_finished(message):
+    play_button.config(state="normal")
+    status_label.config(text=message)
+
+
 def play_mp3():
     if not selected_files:
         messagebox.showinfo("Sonos MP3 Player", "Kies eerst een MP3-bestand of een map.")
@@ -287,56 +493,20 @@ def play_mp3():
         messagebox.showinfo("Sonos MP3 Player", "Zoek eerst Sonos-speakers en selecteer een speaker of groep.")
         return
 
-    target = sonos_targets[index]
-    audio_files = selected_files
-    play_button.config(state="disabled")
-    search_button.config(state="disabled")
-    status_label.config(text="Afspelen starten...")
-
-    def worker():
-        try:
-            start_server()
-            ip = get_lan_ip()
-            device = resolve_group(target).coordinator
-            tracks = []
-            for audio_file in audio_files:
-                path = f"/audio/{uuid4().hex}.mp3"
-                served_files[path] = audio_file
-                tracks.append((audio_file, f"http://{ip}:{PORT}{path}"))
-            if len(tracks) == 1:
-                audio_file, url = tracks[0]
-                device.play_uri(url, title=audio_file.stem, mime_type="audio/mpeg")
-            else:
-                first_position = None
-                for audio_file, url in tracks:
-                    position = device.add_uri_to_queue(
-                        url, title=audio_file.stem, mime_type="audio/mpeg"
-                    )
-                    if first_position is None:
-                        first_position = position
-                device.play_mode = "NORMAL"
-                device.play_from_queue(first_position - 1)
-            app.after(0, lambda: playback_started(target["name"]))
-        except Exception as exc:
-            message = (
-                f"Afspelen starten is mislukt:\n{exc}\n\n"
-                "Controleer ook of Windows Firewall Python toegang tot het privénetwerk geeft."
-            )
-            app.after(0, lambda: show_error(message))
-
-    threading.Thread(target=worker, daemon=True).start()
-
-
-def playback_started(name):
-    play_button.config(state="normal")
-    search_button.config(state="normal")
-    status_label.config(text=f"Afspelen gestart op {name}.")
+    global playlist_files, playlist_index, playlist_target, playback_generation, playback_active
+    playlist_files = selected_files
+    playlist_index = -1
+    playlist_target = sonos_targets[index]
+    playback_generation += 1
+    playback_active = True
+    set_playback_controls(True)
+    play_playlist_track(0, playback_generation)
 
 
 app = tk.Tk()
 app.title("Sonos MP3 Player")
 app.resizable(False, False)
-app.geometry("540x320")
+app.geometry("540x360")
 
 main = ttk.Frame(app, padding=16)
 main.pack(fill="both", expand=True)
@@ -371,6 +541,25 @@ volume_value.pack(side="right")
 
 play_button = ttk.Button(main, text="Afspelen", command=play_mp3)
 play_button.pack(anchor="w", pady=(2, 12))
+
+skip_row = ttk.Frame(main)
+skip_row.pack(anchor="w", pady=(0, 8))
+previous_button = ttk.Button(
+    skip_row, text="Vorig nummer", command=lambda: change_track(-1), state="disabled"
+)
+previous_button.pack(side="left")
+pause_button = ttk.Button(
+    skip_row, text="Pauze", command=toggle_pause, state="disabled"
+)
+pause_button.pack(side="left", padx=(8, 0))
+next_button = ttk.Button(
+    skip_row, text="Volgend nummer", command=lambda: change_track(1), state="disabled"
+)
+next_button.pack(side="left", padx=(8, 0))
+stop_button = ttk.Button(
+    skip_row, text="Stop", command=stop_playback, state="disabled"
+)
+stop_button.pack(side="left", padx=(8, 0))
 
 status_label = ttk.Label(main, text="Kies een MP3 of map en zoek je Sonos-speaker of groep.", wraplength=500)
 status_label.pack(anchor="w")
