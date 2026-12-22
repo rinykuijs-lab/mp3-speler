@@ -23,6 +23,7 @@ playback_active = False
 track_was_playing = False
 selected_metadata = []
 playlist_metadata = []
+member_volume_controls = {}
 
 
 class MP3Handler(BaseHTTPRequestHandler):
@@ -261,11 +262,17 @@ def selected_speaker_changed(event=None):
 
     target = sonos_targets[index]
     status_label.config(text="Volume ophalen...")
+
     def worker():
         try:
-            volume = (resolve_group(target).volume if target["group_id"] is not None
-                      else target["device"].volume)
-            app.after(0, lambda: set_volume_slider(volume, target))
+            if target["group_id"] is not None:
+                group = resolve_group(target)
+                volume = group.volume
+                member_volumes = [(member, member.volume) for member in group.members]
+            else:
+                volume = target["device"].volume
+                member_volumes = []
+            app.after(0, lambda: update_volume_controls(volume, target, member_volumes))
         except Exception as exc:
             message = f"Volume ophalen mislukt: {exc}"
             app.after(0, lambda: set_target_status(target, message))
@@ -293,6 +300,71 @@ def set_volume_slider(volume, target):
 
 def volume_changed(value):
     volume_value.config(text=f"{int(float(value))}%")
+
+
+def update_volume_controls(volume, target, member_volumes):
+    if not target_is_selected(target):
+        return
+    set_volume_slider(volume, target)
+    for child in member_volume_rows.winfo_children():
+        child.destroy()
+    member_volume_controls.clear()
+
+    if not member_volumes:
+        member_volume_area.pack_forget()
+        return
+
+    for row_index, (member, member_volume) in enumerate(member_volumes):
+        ip_address = member.ip_address
+        row = ttk.Frame(member_volume_rows)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text=member.player_name, width=20).pack(side="left", anchor="w")
+        value_label = ttk.Label(row, text=f"{int(member_volume)}%", width=5, anchor="e")
+        slider = ttk.Scale(
+            row, from_=0, to=100, orient="horizontal",
+            command=lambda value, ip=ip_address: member_volume_changed(ip, value),
+        )
+        slider.set(member_volume)
+        slider.pack(side="left", fill="x", expand=True, padx=8)
+        value_label.pack(side="right")
+        slider.bind(
+            "<ButtonRelease-1>",
+            lambda event, ip=ip_address: apply_member_volume(ip),
+        )
+        member_volume_controls[ip_address] = (slider, value_label)
+
+    member_volume_area.pack(fill="x", pady=(0, 10), before=play_button)
+
+
+def member_volume_changed(ip_address, value):
+    controls = member_volume_controls.get(ip_address)
+    if controls is not None:
+        controls[1].config(text=f"{int(float(value))}%")
+
+
+def apply_member_volume(ip_address):
+    controls = member_volume_controls.get(ip_address)
+    index = speaker_box.current()
+    if controls is None or index < 0 or index >= len(sonos_targets):
+        return
+
+    target = sonos_targets[index]
+    volume = int(float(controls[0].get()))
+    status_label.config(text=f"Volume van speaker instellen op {volume}%...")
+
+    def worker():
+        try:
+            group = resolve_group(target)
+            member = next(
+                member for member in group.members if member.ip_address == ip_address
+            )
+            member.volume = volume
+            message = f"Volume van {member.player_name} ingesteld op {volume}%."
+        except Exception as exc:
+            message = f"Volume instellen mislukt: {exc}"
+        app.after(0, lambda: set_target_status(target, message))
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def apply_volume(event=None):
@@ -603,6 +675,10 @@ volume_slider.set(20)
 volume_slider.pack(side="left", fill="x", expand=True, padx=10)
 volume_slider.bind("<ButtonRelease-1>", apply_volume)
 volume_value.pack(side="right")
+
+member_volume_area = ttk.LabelFrame(main, text="Volume per speaker", padding=8)
+member_volume_rows = ttk.Frame(member_volume_area)
+member_volume_rows.pack(fill="x")
 
 play_button = ttk.Button(main, text="Afspelen", command=play_mp3)
 play_button.pack(anchor="w", pady=(2, 12))
