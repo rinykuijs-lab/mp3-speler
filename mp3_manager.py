@@ -1,0 +1,955 @@
+"""MP3 Manager: bibliotheek (32.000+ bestanden), playlists, tags en Sonos-weergave.
+
+Gebruik:  python mp3_manager.py
+Vereist:  pip install -r requirements.txt  (soco, mutagen)
+"""
+import os
+import queue
+import re
+import socket
+import sqlite3
+import threading
+import tkinter as tk
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from mutagen import File as MutagenFile
+from mutagen.easyid3 import EasyID3
+from mutagen.id3 import ID3NoHeaderError
+from soco import discover
+
+DB_PATH = Path(__file__).with_name("library.db")
+PORT = 8766
+MAX_ROWS = 5000        # maximaal aantal rijen in de lijst (zoeken/filteren om te verfijnen)
+UNKNOWN = "(onbekend)"
+
+COLUMNS = [  # (key, kop, breedte, sql-sortering)
+    ("artist", "Artiest", 180, "artist COLLATE NOCASE {d}, album COLLATE NOCASE, track_no, title COLLATE NOCASE"),
+    ("album", "Album", 180, "album COLLATE NOCASE {d}, artist COLLATE NOCASE, track_no, title COLLATE NOCASE"),
+    ("track", "#", 40, "track_no {d}, title COLLATE NOCASE"),
+    ("title", "Titel", 240, "title COLLATE NOCASE {d}, artist COLLATE NOCASE"),
+    ("year", "Jaar", 60, "year {d}, artist COLLATE NOCASE, album COLLATE NOCASE, track_no"),
+    ("genre", "Genre", 110, "genre COLLATE NOCASE {d}, artist COLLATE NOCASE, album COLLATE NOCASE, track_no"),
+    ("duration", "Duur", 60, "duration {d}"),
+    ("path", "Bestand", 300, "path COLLATE NOCASE {d}"),
+]
+SELECT = "SELECT id, artist, album, track_no, title, year, genre, duration, path FROM tracks"
+TAG_FIELDS = [("artist", "Artiest"), ("album", "Album"), ("albumartist", "Albumartiest"),
+              ("title", "Titel"), ("tracknumber", "Tracknummer"), ("date", "Jaar"), ("genre", "Genre")]
+
+
+# ----------------------------------------------------------------- database
+def connect():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS tracks(
+        id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, mtime REAL,
+        artist TEXT DEFAULT '', album TEXT DEFAULT '', albumartist TEXT DEFAULT '',
+        title TEXT DEFAULT '', track_no INTEGER DEFAULT 0, year TEXT DEFAULT '',
+        genre TEXT DEFAULT '', duration INTEGER DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS i_tracks_art ON tracks(artist COLLATE NOCASE, album COLLATE NOCASE, track_no);
+    CREATE TABLE IF NOT EXISTS folders(path TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS playlists(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+    CREATE TABLE IF NOT EXISTS playlist_items(
+        id INTEGER PRIMARY KEY, playlist_id INTEGER NOT NULL, pos INTEGER NOT NULL,
+        track_id INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS i_pl_items ON playlist_items(playlist_id, pos);
+    """)
+    return conn
+
+
+def first(tags, key):
+    value = tags.get(key) if tags else None
+    return str(value[0]).strip() if value else ""
+
+
+def parse_track_no(text):
+    match = re.match(r"\s*(\d+)", text or "")
+    return int(match.group(1)) if match else 0
+
+
+def read_file_info(path):
+    """Lees tags + duur. Geeft dict terug (ook voor bestanden zonder tags)."""
+    info = dict(artist="", album="", albumartist="", title=Path(path).stem,
+                track_no=0, year="", genre="", duration=0)
+    try:
+        audio = MutagenFile(path, easy=True)
+        if audio is None:
+            return info
+        tags = audio.tags
+        info["artist"] = first(tags, "artist")
+        info["album"] = first(tags, "album")
+        info["albumartist"] = first(tags, "albumartist")
+        info["title"] = first(tags, "title") or info["title"]
+        info["track_no"] = parse_track_no(first(tags, "tracknumber"))
+        info["year"] = first(tags, "date")[:4]
+        info["genre"] = first(tags, "genre")
+        info["duration"] = int(audio.info.length) if audio.info else 0
+    except Exception:
+        pass
+    return info
+
+
+def scan_folders(folders, progress):
+    """Incrementele scan; draait in een thread met een eigen databaseverbinding."""
+    conn = connect()
+    known = {p: m for p, m in conn.execute("SELECT path, mtime FROM tracks")}
+    seen, added, count = set(), 0, 0
+    for folder in folders:
+        for dirpath, _, files in os.walk(folder):
+            for name in files:
+                if not name.lower().endswith(".mp3"):
+                    continue
+                path = os.path.join(dirpath, name)
+                seen.add(path)
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    continue
+                count += 1
+                if known.get(path) != mtime:
+                    info = read_file_info(path)
+                    conn.execute(
+                        """INSERT INTO tracks(path, mtime, artist, album, albumartist, title,
+                               track_no, year, genre, duration)
+                           VALUES(:path,:mtime,:artist,:album,:albumartist,:title,:track_no,:year,:genre,:duration)
+                           ON CONFLICT(path) DO UPDATE SET mtime=:mtime, artist=:artist, album=:album,
+                               albumartist=:albumartist, title=:title, track_no=:track_no, year=:year,
+                               genre=:genre, duration=:duration""",
+                        dict(info, path=path, mtime=mtime))
+                    added += 1
+                    if added % 500 == 0:
+                        conn.commit()
+                if count % 200 == 0:
+                    progress(f"Scannen... {count} bestanden ({added} nieuw/gewijzigd)")
+    # verwijder bestanden die niet meer bestaan binnen de gescande mappen
+    roots = tuple(os.path.normcase(os.path.abspath(f)) for f in folders)
+    removed = 0
+    for tid, path in conn.execute("SELECT id, path FROM tracks").fetchall():
+        if path not in seen and os.path.normcase(path).startswith(roots):
+            conn.execute("DELETE FROM tracks WHERE id=?", (tid,))
+            conn.execute("DELETE FROM playlist_items WHERE track_id=?", (tid,))
+            removed += 1
+    conn.commit()
+    conn.close()
+    return count, added, removed
+
+
+def write_tags(path, changes):
+    """changes: {easyid3-sleutel: waarde}; lege waarde verwijdert de tag."""
+    try:
+        tags = EasyID3(path)
+    except ID3NoHeaderError:
+        tags = EasyID3()
+    for key, value in changes.items():
+        if value:
+            tags[key] = value
+        elif key in tags:
+            del tags[key]
+    tags.save(path)
+
+
+# ------------------------------------------------------------ http (voor Sonos)
+class TrackHandler(BaseHTTPRequestHandler):
+    """Serveert /t/<id>.mp3 vanuit de database, met Range-ondersteuning."""
+
+    def do_GET(self):
+        self._send()
+
+    def do_HEAD(self):
+        self._send(head_only=True)
+
+    def _lookup(self):
+        match = re.fullmatch(r"/t/(\d+)\.mp3", self.path.split("?", 1)[0])
+        if not match:
+            return None
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            row = conn.execute("SELECT path FROM tracks WHERE id=?", (int(match.group(1)),)).fetchone()
+        finally:
+            conn.close()
+        return Path(row[0]) if row else None
+
+    def _send(self, head_only=False):
+        audio_file = self._lookup()
+        if audio_file is None or not audio_file.is_file():
+            self.send_error(404)
+            return
+        try:
+            size = audio_file.stat().st_size
+            start, end = 0, size - 1
+            rng = self.headers.get("Range")
+            if rng:
+                try:
+                    unit, value = rng.split("=", 1)
+                    if unit.strip() != "bytes":
+                        raise ValueError
+                    a, b = value.split("-", 1)
+                    if a:
+                        start = int(a)
+                    if b:
+                        end = min(int(b), size - 1)
+                    if start > end or start >= size:
+                        raise ValueError
+                except ValueError:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only:
+                with audio_file.open("rb") as f:
+                    f.seek(start)
+                    remaining = end - start + 1
+                    while remaining:
+                        chunk = f.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+        except (OSError, ConnectionError):
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+def lan_ip():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 80))
+        return sock.getsockname()[0]
+    finally:
+        sock.close()
+
+
+def fmt_duration(seconds):
+    return f"{seconds // 60}:{seconds % 60:02d}" if seconds else ""
+
+
+# ---------------------------------------------------------------------- GUI
+class TagDialog(tk.Toplevel):
+    def __init__(self, parent, rows):
+        super().__init__(parent)
+        self.title(f"Tags bewerken ({len(rows)} bestand{'en' if len(rows) != 1 else ''})")
+        self.transient(parent)
+        self.result = None
+        self.initial = {}
+        self.vars = {}
+        frame = ttk.Frame(self, padding=12)
+        frame.pack(fill="both", expand=True)
+        if len(rows) > 1:
+            ttk.Label(frame, text="Leeg veld = ongewijzigd laten (bij verschillende waarden).",
+                      foreground="#555").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        for i, (key, label) in enumerate(TAG_FIELDS, start=1):
+            values = {r.get(key, "") for r in rows}
+            initial = values.pop() if len(values) == 1 else ""
+            self.initial[key] = initial
+            self.vars[key] = tk.StringVar(value=initial)
+            ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", pady=2)
+            ttk.Entry(frame, textvariable=self.vars[key], width=44).grid(row=i, column=1, pady=2, padx=(8, 0))
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=len(TAG_FIELDS) + 1, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(buttons, text="Opslaan", command=self.save).pack(side="left")
+        ttk.Button(buttons, text="Annuleren", command=self.destroy).pack(side="left", padx=(8, 0))
+        self.bind("<Return>", lambda e: self.save())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.grab_set()
+
+    def save(self):
+        self.result = {k: v.get().strip() for k, v in self.vars.items()
+                       if v.get().strip() != self.initial[k]}
+        self.destroy()
+
+
+class PlaylistChooser(tk.Toplevel):
+    def __init__(self, parent, names):
+        super().__init__(parent)
+        self.title("Toevoegen aan playlist")
+        self.transient(parent)
+        self.result = None
+        frame = ttk.Frame(self, padding=12)
+        frame.pack()
+        ttk.Label(frame, text="Kies een playlist of typ een nieuwe naam:").pack(anchor="w")
+        self.box = ttk.Combobox(frame, values=names, width=40)
+        self.box.pack(pady=8)
+        if names:
+            self.box.current(0)
+        row = ttk.Frame(frame)
+        row.pack(anchor="e")
+        ttk.Button(row, text="OK", command=self.ok).pack(side="left")
+        ttk.Button(row, text="Annuleren", command=self.destroy).pack(side="left", padx=(8, 0))
+        self.bind("<Return>", lambda e: self.ok())
+        self.grab_set()
+        self.box.focus_set()
+
+    def ok(self):
+        self.result = self.box.get().strip() or None
+        self.destroy()
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("MP3 Manager")
+        self.geometry("1280x760")
+        self.conn = connect()
+        self.sort_key, self.sort_desc = "artist", False
+        self.filter = None            # None | (artist, None) | (artist, album)
+        self.artist_nodes = {}        # iid -> (artist, album|None)
+        self.devices = []
+        self.http = None
+        self.msgs = queue.Queue()
+        self.scanning = False
+        self.pq_ids, self.pq_index, self.pq_gen = [], -1, 0
+        self.pq_active, self.pq_was_playing, self.pq_coord = False, False, None
+
+        self.build_ui()
+        self.refresh_artists()
+        self.refresh_tracks()
+        self.refresh_playlists()
+        self.after(200, self.poll_messages)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # ------------------------------------------------------------ opbouw
+    def build_ui(self):
+        self.status = tk.StringVar(value="Voeg een map toe om je bibliotheek te scannen.")
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill="both", expand=True, padx=6, pady=6)
+        lib = ttk.Frame(notebook)
+        pls = ttk.Frame(notebook)
+        notebook.add(lib, text="Bibliotheek")
+        notebook.add(pls, text="Playlists")
+        self.build_library(lib)
+        self.build_playlists(pls)
+        self.build_sonos_bar()
+        ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken").pack(fill="x", side="bottom")
+
+    def build_library(self, parent):
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", pady=4)
+        ttk.Button(bar, text="Map toevoegen + scannen...", command=self.add_folder).pack(side="left")
+        ttk.Button(bar, text="Alles opnieuw scannen", command=self.rescan).pack(side="left", padx=6)
+        ttk.Label(bar, text="Zoeken:").pack(side="left", padx=(16, 4))
+        self.search = tk.StringVar()
+        self._search_job = None
+        self.search.trace_add("write", lambda *a: self.schedule_search())
+        ttk.Entry(bar, textvariable=self.search, width=36).pack(side="left")
+        self.count_label = ttk.Label(bar, text="")
+        self.count_label.pack(side="left", padx=12)
+
+        paned = ttk.PanedWindow(parent, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        left = ttk.Frame(paned)
+        self.artist_tree = ttk.Treeview(left, show="tree", selectmode="browse")
+        sb = ttk.Scrollbar(left, command=self.artist_tree.yview)
+        self.artist_tree.configure(yscrollcommand=sb.set)
+        self.artist_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.artist_tree.bind("<<TreeviewSelect>>", self.on_artist_select)
+        self.artist_tree.bind("<<TreeviewOpen>>", self.on_artist_open)
+        paned.add(left, weight=1)
+
+        right = ttk.Frame(paned)
+        self.tree = ttk.Treeview(right, columns=[c[0] for c in COLUMNS], show="headings",
+                                 selectmode="extended")
+        for key, head, width, _ in COLUMNS:
+            self.tree.heading(key, text=head, command=lambda k=key: self.sort_by(k))
+            self.tree.column(key, width=width, anchor="e" if key in ("track", "year", "duration") else "w")
+        sb2 = ttk.Scrollbar(right, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb2.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb2.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", lambda e: self.play_library())
+        paned.add(right, weight=4)
+
+        bottom = ttk.Frame(parent)
+        bottom.pack(fill="x", pady=4)
+        ttk.Button(bottom, text="Tags bewerken...", command=self.edit_tags).pack(side="left")
+        ttk.Button(bottom, text="Toevoegen aan playlist...", command=self.add_to_playlist).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Afspelen op Sonos", command=self.play_library).pack(side="left")
+
+    def build_playlists(self, parent):
+        paned = ttk.PanedWindow(parent, orient="horizontal")
+        paned.pack(fill="both", expand=True, pady=4)
+
+        left = ttk.Frame(paned)
+        self.pl_list = tk.Listbox(left, exportselection=False, width=30)
+        self.pl_list.pack(fill="both", expand=True)
+        self.pl_list.bind("<<ListboxSelect>>", lambda e: self.refresh_playlist_items())
+        row = ttk.Frame(left)
+        row.pack(fill="x", pady=4)
+        ttk.Button(row, text="Nieuw", command=self.new_playlist).pack(side="left")
+        ttk.Button(row, text="Hernoem", command=self.rename_playlist).pack(side="left", padx=4)
+        ttk.Button(row, text="Verwijder", command=self.delete_playlist).pack(side="left")
+        paned.add(left, weight=1)
+
+        right = ttk.Frame(paned)
+        cols = ("artist", "title", "album", "duration")
+        self.pl_tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="extended")
+        for key, head, w in (("artist", "Artiest", 200), ("title", "Titel", 280),
+                             ("album", "Album", 200), ("duration", "Duur", 60)):
+            self.pl_tree.heading(key, text=head)
+            self.pl_tree.column(key, width=w, anchor="w")
+        sb = ttk.Scrollbar(right, command=self.pl_tree.yview)
+        self.pl_tree.configure(yscrollcommand=sb.set)
+        self.pl_tree.pack(side="top", fill="both", expand=True)
+        self.pl_tree.bind("<Double-1>", lambda e: self.play_playlist())
+        row = ttk.Frame(right)
+        row.pack(fill="x", pady=4)
+        for text, cmd in (("Omhoog", lambda: self.move_item(-1)), ("Omlaag", lambda: self.move_item(1)),
+                          ("Verwijder uit lijst", self.remove_items),
+                          ("Exporteer M3U...", self.export_m3u),
+                          ("Afspelen op Sonos", self.play_playlist)):
+            ttk.Button(row, text=text, command=cmd).pack(side="left", padx=(0, 6))
+        paned.add(right, weight=4)
+
+    def build_sonos_bar(self):
+        bar = ttk.LabelFrame(self, text="Sonos", padding=6)
+        bar.pack(fill="x", padx=6, pady=(0, 4))
+        ttk.Button(bar, text="Zoek Sonos", command=self.find_sonos).pack(side="left")
+        self.speaker_box = ttk.Combobox(bar, state="readonly", width=36)
+        self.speaker_box.pack(side="left", padx=6)
+        self.speaker_box.bind("<<ComboboxSelected>>", lambda e: self.load_volume())
+        for text, cmd in (("⏮", "previous"), ("⏯ Pauze/Hervat", "toggle"), ("⏭", "next"), ("⏹", "stop")):
+            ttk.Button(bar, text=text, command=lambda c=cmd: self.transport(c)).pack(side="left", padx=2)
+        ttk.Label(bar, text="Volume").pack(side="left", padx=(16, 4))
+        self.volume = ttk.Scale(bar, from_=0, to=100, orient="horizontal", length=180)
+        self.volume.pack(side="left")
+        self.volume.bind("<ButtonRelease-1>", self.apply_volume)
+
+    # ------------------------------------------------------------ bibliotheek
+    def set_status(self, text):
+        self.status.set(text)
+
+    def poll_messages(self):
+        try:
+            while True:
+                kind, payload = self.msgs.get_nowait()
+                if kind == "status":
+                    self.set_status(payload)
+                elif kind == "scan_done":
+                    self.scanning = False
+                    count, added, removed = payload
+                    self.set_status(f"Scan klaar: {count} bestanden, {added} nieuw/gewijzigd, {removed} verwijderd.")
+                    self.refresh_artists()
+                    self.refresh_tracks()
+                elif kind == "call":
+                    payload()
+        except queue.Empty:
+            pass
+        self.after(200, self.poll_messages)
+
+    def post(self, kind, payload):
+        self.msgs.put((kind, payload))
+
+    def add_folder(self):
+        folder = filedialog.askdirectory(title="Kies je muziekmap")
+        if folder:
+            self.conn.execute("INSERT OR IGNORE INTO folders(path) VALUES(?)", (folder,))
+            self.conn.commit()
+            self.start_scan([folder])
+
+    def rescan(self):
+        folders = [r[0] for r in self.conn.execute("SELECT path FROM folders")]
+        if not folders:
+            messagebox.showinfo("MP3 Manager", "Voeg eerst een map toe.")
+            return
+        self.start_scan(folders)
+
+    def start_scan(self, folders):
+        if self.scanning:
+            messagebox.showinfo("MP3 Manager", "Er loopt al een scan.")
+            return
+        self.scanning = True
+
+        def worker():
+            try:
+                result = scan_folders(folders, lambda m: self.post("status", m))
+                self.post("scan_done", result)
+            except Exception as exc:
+                self.post("call", lambda: (setattr(self, "scanning", False),
+                                           messagebox.showerror("MP3 Manager", f"Scan mislukt:\n{exc}")))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.set_status("Scannen gestart...")
+
+    def refresh_artists(self):
+        self.artist_tree.delete(*self.artist_tree.get_children())
+        self.artist_nodes.clear()
+        self.artist_tree.insert("", "end", iid="all", text="Alle muziek")
+        self.artist_nodes["all"] = None
+        rows = self.conn.execute(
+            "SELECT artist, COUNT(*) FROM tracks GROUP BY artist ORDER BY artist COLLATE NOCASE").fetchall()
+        for i, (artist, n) in enumerate(rows):
+            iid = f"a{i}"
+            self.artist_nodes[iid] = (artist, None)
+            self.artist_tree.insert("", "end", iid=iid, text=f"{artist or UNKNOWN} ({n})")
+            self.artist_tree.insert(iid, "end", iid=f"{iid}_dummy", text="...")
+        self.filter = None
+
+    def on_artist_open(self, event):
+        iid = self.artist_tree.focus()
+        children = self.artist_tree.get_children(iid)
+        if len(children) == 1 and children[0].endswith("_dummy"):
+            self.artist_tree.delete(children[0])
+            artist = self.artist_nodes[iid][0]
+            for j, (album, n) in enumerate(self.conn.execute(
+                    "SELECT album, COUNT(*) FROM tracks WHERE artist=? GROUP BY album "
+                    "ORDER BY album COLLATE NOCASE", (artist,))):
+                cid = f"{iid}_{j}"
+                self.artist_nodes[cid] = (artist, album)
+                self.artist_tree.insert(iid, "end", iid=cid, text=f"{album or UNKNOWN} ({n})")
+
+    def on_artist_select(self, event):
+        sel = self.artist_tree.selection()
+        if sel:
+            self.filter = self.artist_nodes.get(sel[0])
+            self.refresh_tracks()
+
+    def schedule_search(self):
+        if self._search_job:
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(300, self.refresh_tracks)
+
+    def sort_by(self, key):
+        self.sort_desc = (not self.sort_desc) if key == self.sort_key else False
+        self.sort_key = key
+        self.refresh_tracks()
+
+    def refresh_tracks(self):
+        where, args = [], []
+        if self.filter:
+            where.append("artist=?")
+            args.append(self.filter[0])
+            if self.filter[1] is not None:
+                where.append("album=?")
+                args.append(self.filter[1])
+        for word in self.search.get().split():
+            where.append("(artist||' '||album||' '||title||' '||genre||' '||year) LIKE ?")
+            args.append(f"%{word}%")
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        order = next(c[3] for c in COLUMNS if c[0] == self.sort_key).format(d="DESC" if self.sort_desc else "")
+        total = self.conn.execute("SELECT COUNT(*) FROM tracks" + clause, args).fetchone()[0]
+        rows = self.conn.execute(f"{SELECT}{clause} ORDER BY {order} LIMIT {MAX_ROWS}", args).fetchall()
+        self.tree.delete(*self.tree.get_children())
+        for r in rows:
+            self.tree.insert("", "end", iid=str(r[0]), values=(
+                r[1], r[2], r[3] or "", r[4], r[5], r[6], fmt_duration(r[7]), r[8]))
+        shown = f"{len(rows)} van {total}" if total > len(rows) else str(total)
+        self.count_label.config(text=f"{shown} nummers")
+
+    def selected_ids(self):
+        return [int(i) for i in self.tree.selection()]
+
+    # ------------------------------------------------------------ tags
+    def edit_tags(self):
+        ids = self.selected_ids()
+        if not ids:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst nummers.")
+            return
+        marks = ",".join("?" * len(ids))
+        cur = self.conn.execute(
+            f"SELECT id, path, artist, album, albumartist, title, track_no, year, genre FROM tracks "
+            f"WHERE id IN ({marks})", ids)
+        rows = []
+        for tid, path, artist, album, albumartist, title, track_no, year, genre in cur:
+            rows.append(dict(id=tid, path=path, artist=artist, album=album, albumartist=albumartist,
+                             title=title, tracknumber=str(track_no or ""), date=year, genre=genre))
+        dialog = TagDialog(self, rows)
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        changes = dialog.result
+        self.set_status(f"Tags schrijven naar {len(rows)} bestand(en)...")
+
+        def worker():
+            conn = connect()
+            errors = []
+            for r in rows:
+                try:
+                    write_tags(r["path"], changes)
+                    sets = {"mtime": os.path.getmtime(r["path"])}
+                    for key, value in changes.items():
+                        if key == "tracknumber":
+                            sets["track_no"] = parse_track_no(value)
+                        elif key == "date":
+                            sets["year"] = value[:4]
+                        else:
+                            sets[key] = value
+                    conn.execute("UPDATE tracks SET " + ",".join(f"{k}=?" for k in sets) + " WHERE id=?",
+                                 (*sets.values(), r["id"]))
+                except Exception as exc:
+                    errors.append(f"{os.path.basename(r['path'])}: {exc}")
+            conn.commit()
+            conn.close()
+
+            def done():
+                self.refresh_artists()
+                self.refresh_tracks()
+                if errors:
+                    messagebox.showerror("MP3 Manager", "Fouten:\n" + "\n".join(errors[:10]))
+                self.set_status(f"Tags opgeslagen voor {len(rows) - len(errors)} bestand(en).")
+            self.post("call", done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------ playlists
+    def refresh_playlists(self, select=None):
+        self.playlists = self.conn.execute("SELECT id, name FROM playlists ORDER BY name COLLATE NOCASE").fetchall()
+        self.pl_list.delete(0, "end")
+        for _, name in self.playlists:
+            self.pl_list.insert("end", name)
+        if select is not None:
+            for i, (pid, _) in enumerate(self.playlists):
+                if pid == select:
+                    self.pl_list.selection_set(i)
+        self.refresh_playlist_items()
+
+    def current_playlist(self):
+        sel = self.pl_list.curselection()
+        return self.playlists[sel[0]] if sel else None
+
+    def refresh_playlist_items(self):
+        self.pl_tree.delete(*self.pl_tree.get_children())
+        pl = self.current_playlist()
+        if not pl:
+            return
+        rows = self.conn.execute(
+            "SELECT i.id, t.artist, t.title, t.album, t.duration FROM playlist_items i "
+            "JOIN tracks t ON t.id=i.track_id WHERE i.playlist_id=? ORDER BY i.pos", (pl[0],))
+        for iid, artist, title, album, dur in rows:
+            self.pl_tree.insert("", "end", iid=str(iid), values=(artist, title, album, fmt_duration(dur)))
+
+    def ask_name(self, title, initial=""):
+        dialog = PlaylistChooser(self, [])
+        dialog.title(title)
+        dialog.box.set(initial)
+        self.wait_window(dialog)
+        return dialog.result
+
+    def new_playlist(self):
+        name = self.ask_name("Nieuwe playlist")
+        if name:
+            pid = self.create_playlist(name)
+            self.refresh_playlists(pid)
+
+    def create_playlist(self, name):
+        row = self.conn.execute("SELECT id FROM playlists WHERE name=?", (name,)).fetchone()
+        if row:
+            return row[0]
+        pid = self.conn.execute("INSERT INTO playlists(name) VALUES(?)", (name,)).lastrowid
+        self.conn.commit()
+        return pid
+
+    def rename_playlist(self):
+        pl = self.current_playlist()
+        if not pl:
+            return
+        name = self.ask_name("Playlist hernoemen", pl[1])
+        if name:
+            try:
+                self.conn.execute("UPDATE playlists SET name=? WHERE id=?", (name, pl[0]))
+                self.conn.commit()
+            except sqlite3.IntegrityError:
+                messagebox.showerror("MP3 Manager", "Die naam bestaat al.")
+            self.refresh_playlists(pl[0])
+
+    def delete_playlist(self):
+        pl = self.current_playlist()
+        if pl and messagebox.askyesno("MP3 Manager", f"Playlist '{pl[1]}' verwijderen?"):
+            self.conn.execute("DELETE FROM playlist_items WHERE playlist_id=?", (pl[0],))
+            self.conn.execute("DELETE FROM playlists WHERE id=?", (pl[0],))
+            self.conn.commit()
+            self.refresh_playlists()
+
+    def add_to_playlist(self):
+        ids = [int(i) for i in self.tree.selection()]  # in schermvolgorde
+        ids = [i for i in (int(x) for x in self.tree.get_children()) if i in set(ids)]
+        if not ids:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst nummers.")
+            return
+        dialog = PlaylistChooser(self, [n for _, n in self.conn.execute(
+            "SELECT id, name FROM playlists ORDER BY name COLLATE NOCASE")])
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        pid = self.create_playlist(dialog.result)
+        pos = self.conn.execute("SELECT COALESCE(MAX(pos), 0) FROM playlist_items WHERE playlist_id=?",
+                                (pid,)).fetchone()[0]
+        self.conn.executemany("INSERT INTO playlist_items(playlist_id, pos, track_id) VALUES(?,?,?)",
+                              [(pid, pos + n + 1, t) for n, t in enumerate(ids)])
+        self.conn.commit()
+        self.refresh_playlists(pid)
+        self.set_status(f"{len(ids)} nummer(s) toegevoegd aan '{dialog.result}'.")
+
+    def remove_items(self):
+        sel = self.pl_tree.selection()
+        if sel:
+            self.conn.executemany("DELETE FROM playlist_items WHERE id=?", [(int(i),) for i in sel])
+            self.conn.commit()
+            self.refresh_playlist_items()
+
+    def move_item(self, direction):
+        pl = self.current_playlist()
+        sel = [int(i) for i in self.pl_tree.selection()]
+        if not pl or not sel:
+            return
+        order = [int(i) for i in self.pl_tree.get_children()]
+        indexes = sorted(order.index(i) for i in sel)
+        if direction < 0:
+            for idx in indexes:
+                if idx > 0 and order[idx - 1] not in sel:
+                    order[idx - 1], order[idx] = order[idx], order[idx - 1]
+        else:
+            for idx in reversed(indexes):
+                if idx < len(order) - 1 and order[idx + 1] not in sel:
+                    order[idx + 1], order[idx] = order[idx], order[idx + 1]
+        self.conn.executemany("UPDATE playlist_items SET pos=? WHERE id=?",
+                              [(n, i) for n, i in enumerate(order)])
+        self.conn.commit()
+        self.refresh_playlist_items()
+        self.pl_tree.selection_set([str(i) for i in sel])
+
+    def export_m3u(self):
+        pl = self.current_playlist()
+        if not pl:
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".m3u8", initialfile=f"{pl[1]}.m3u8",
+                                            filetypes=[("M3U8-playlist", "*.m3u8"), ("M3U", "*.m3u")])
+        if not path:
+            return
+        rows = self.conn.execute(
+            "SELECT t.duration, t.artist, t.title, t.path FROM playlist_items i "
+            "JOIN tracks t ON t.id=i.track_id WHERE i.playlist_id=? ORDER BY i.pos", (pl[0],)).fetchall()
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("#EXTM3U\n")
+            for dur, artist, title, p in rows:
+                f.write(f"#EXTINF:{dur},{artist} - {title}\n{p}\n")
+        self.set_status(f"{len(rows)} nummers geëxporteerd naar {path}.")
+
+    # ------------------------------------------------------------ sonos
+    def find_sonos(self):
+        self.set_status("Sonos-speakers zoeken...")
+
+        def worker():
+            try:
+                found = discover(timeout=5) or []
+                devices = sorted((d for d in found if d.is_visible), key=lambda d: d.player_name.casefold())
+                self.post("call", lambda: self.devices_found(devices))
+            except Exception as exc:
+                self.post("call", lambda: messagebox.showerror("MP3 Manager", f"Zoeken mislukt:\n{exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def devices_found(self, devices):
+        self.devices = devices
+        self.speaker_box["values"] = [f"{d.player_name} ({d.ip_address})" for d in devices]
+        if devices:
+            self.speaker_box.current(0)
+            self.set_status(f"{len(devices)} Sonos-speaker(s) gevonden.")
+            self.load_volume()
+        else:
+            self.set_status("Geen Sonos gevonden. Zitten pc en Sonos op hetzelfde netwerk?")
+
+    def current_device(self):
+        i = self.speaker_box.current()
+        if i < 0 or i >= len(self.devices):
+            return None
+        return self.devices[i]
+
+    def coordinator(self, device):
+        group = device.group
+        return group.coordinator if group else device
+
+    def run_sonos(self, action, error_prefix="Sonos"):
+        device = self.current_device()
+        if device is None:
+            messagebox.showinfo("MP3 Manager", "Zoek eerst Sonos-speakers en kies er één.")
+            return
+
+        def worker():
+            try:
+                action(device)
+            except Exception as exc:
+                self.post("call", lambda: self.set_status(f"{error_prefix} mislukt: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def load_volume(self):
+        device = self.current_device()
+        if device is None:
+            return
+
+        def worker():
+            try:
+                vol = device.volume
+                self.post("call", lambda: self.volume.set(vol))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def apply_volume(self, event=None):
+        vol = int(float(self.volume.get()))
+        self.run_sonos(lambda d: setattr(d, "volume", vol), "Volume instellen")
+
+    # De afspeellijst wordt volledig door dit programma beheerd: de Sonos-wachtrij
+    # wordt niet gebruikt. Elk nummer wordt los gestart met play_uri; zodra de Sonos
+    # stopt, start het programma zelf het volgende nummer.
+    def bg(self, action, error_prefix="Sonos"):
+        def worker():
+            try:
+                action()
+            except Exception as exc:
+                self.post("call", lambda: self.set_status(f"{error_prefix} mislukt: {exc}"))
+        threading.Thread(target=worker, daemon=True).start()
+    def transport(self, command):
+        if not self.pq_ids or self.pq_coord is None:
+            return
+        if command == "next":
+            self.play_index(self.pq_index + 1)
+        elif command == "previous":
+            self.play_index(max(0, self.pq_index - 1))
+        elif command == "stop":
+            self.stop_playback()
+        elif command == "toggle":
+            coord = self.pq_coord
+            def action():
+                state = coord.get_current_transport_info()["current_transport_state"]
+                if state == "PLAYING":
+                    coord.pause()
+                    self.post("call", lambda: self.set_status("Gepauzeerd."))
+                else:
+                    coord.play()
+                    self.post("call", lambda: self.set_status("Afspelen hervat."))
+            self.bg(action, "Pauze/hervat")
+    def play_ids(self, ids):
+        if not ids:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst nummers.")
+            return
+        device = self.current_device()
+        if device is None:
+            messagebox.showinfo("MP3 Manager", "Zoek eerst Sonos-speakers en kies er één.")
+            return
+        if self.http is None:
+            try:
+                self.http = ThreadingHTTPServer(("0.0.0.0", PORT), TrackHandler)
+            except OSError as exc:
+                messagebox.showerror("MP3 Manager", f"Webserver starten mislukt (poort {PORT}):\n{exc}")
+                return
+            threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.pq_gen += 1
+        self.pq_ids = list(ids)
+        self.pq_index = -1
+        self.pq_active = True
+        self.pq_coord = None
+        self.set_status("Afspelen starten...")
+        def resolve():
+            coord = self.coordinator(device)
+            def go():
+                self.pq_coord = coord
+                self.play_index(0)
+            self.post("call", go)
+        self.bg(resolve, "Afspelen")
+    def play_index(self, index):
+        if not self.pq_active or self.pq_coord is None:
+            return
+        if index >= len(self.pq_ids):
+            self.pq_active = False
+            self.pq_gen += 1
+            self.set_status("Afspeellijst afgelopen.")
+            return
+        self.pq_gen += 1
+        gen = self.pq_gen
+        self.pq_index = index
+        self.pq_was_playing = False
+        tid = self.pq_ids[index]
+        coord = self.pq_coord
+        row = self.conn.execute("SELECT artist, title FROM tracks WHERE id=?", (tid,)).fetchone() or ("", "")
+        label = f"{row[0]} - {row[1]}".strip(" -")
+        self.set_status(f"Nummer {index + 1}/{len(self.pq_ids)} starten: {label}")
+        def action():
+            coord.play_uri(f"http://{lan_ip()}:{PORT}/t/{tid}.mp3", title=row[1] or label,
+                           mime_type="audio/mpeg")
+            self.post("call", lambda: self.track_started(gen, index, label))
+        self.bg(action, "Afspelen")
+    def track_started(self, gen, index, label):
+        if gen != self.pq_gen or not self.pq_active:
+            return
+        self.set_status(f"Speelt nu ({index + 1}/{len(self.pq_ids)}): {label}")
+        self.after(1500, lambda: self.poll_playback(gen))
+    def poll_playback(self, gen):
+        if gen != self.pq_gen or not self.pq_active:
+            return
+        coord = self.pq_coord
+        def worker():
+            try:
+                state = coord.get_current_transport_info()["current_transport_state"]
+                self.post("call", lambda: self.handle_state(gen, state))
+            except Exception:
+                self.post("call", lambda: self.after(2000, lambda: self.poll_playback(gen)))
+        threading.Thread(target=worker, daemon=True).start()
+    def handle_state(self, gen, state):
+        if gen != self.pq_gen or not self.pq_active:
+            return
+        if state == "PLAYING":
+            self.pq_was_playing = True
+        elif state == "STOPPED" and self.pq_was_playing:
+            self.play_index(self.pq_index + 1)
+            return
+        self.after(2000, lambda: self.poll_playback(gen))
+    def stop_playback(self):
+        coord = self.pq_coord
+        self.pq_active = False
+        self.pq_gen += 1
+        if coord is not None:
+            def action():
+                coord.stop()
+                self.post("call", lambda: self.set_status("Gestopt."))
+            self.bg(action, "Stoppen")
+
+    def play_library(self):
+        sel = [int(i) for i in self.tree.selection()]
+        if len(sel) == 1:  # speel de zichtbare lijst vanaf de selectie
+            visible = [int(i) for i in self.tree.get_children()]
+            start = visible.index(sel[0])
+            sel = visible[start:]
+        else:
+            sel = [i for i in (int(x) for x in self.tree.get_children()) if i in set(sel)]
+        self.play_ids(sel)
+
+    def play_playlist(self):
+        items = [int(i) for i in self.pl_tree.get_children()]
+        if not items:
+            return
+        sel = [int(i) for i in self.pl_tree.selection()]
+        if sel:
+            items = items[items.index(sel[0]):]
+        marks = ",".join("?" * len(items))
+        mapping = dict(self.conn.execute(
+            f"SELECT id, track_id FROM playlist_items WHERE id IN ({marks})", items))
+        self.play_ids([mapping[i] for i in items])
+
+    def on_close(self):
+        if self.http is not None:
+            self.http.shutdown()
+            self.http.server_close()
+        self.conn.close()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()
+
+
