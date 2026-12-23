@@ -374,6 +374,7 @@ class App(tk.Tk):
         self.scanning = False
         self.pq_ids, self.pq_index, self.pq_gen = [], -1, 0
         self.pq_active, self.pq_was_playing, self.pq_coord = False, False, None
+        self.playing_track_id = None
         self.detail_track_id = None
 
         self.build_ui()
@@ -428,8 +429,11 @@ class App(tk.Tk):
         content = ttk.PanedWindow(right, orient="horizontal")
         content.pack(fill="both", expand=True)
         list_frame = ttk.Frame(content)
-        self.tree = ttk.Treeview(list_frame, columns=[c[0] for c in COLUMNS], show="headings",
+        self.tree = ttk.Treeview(list_frame, columns=["playing"] + [c[0] for c in COLUMNS], show="headings",
                                  selectmode="extended")
+        self.tree.heading("playing", text="▶")
+        self.tree.column("playing", width=32, minwidth=32, stretch=False, anchor="center")
+        self.tree.tag_configure("playing", background="#d9edf7")
         for key, head, width, _ in COLUMNS:
             self.tree.heading(key, text=head, command=lambda k=key: self.sort_by(k))
             self.tree.column(key, width=width, anchor="e" if key in ("track", "year", "duration") else "w")
@@ -644,13 +648,23 @@ class App(tk.Tk):
         rows = self.conn.execute(f"{SELECT}{clause} ORDER BY {order} LIMIT {MAX_ROWS}", args).fetchall()
         self.tree.delete(*self.tree.get_children())
         for r in rows:
-            self.tree.insert("", "end", iid=str(r[0]), values=(
-                r[1], r[2], r[3] or "", r[4], r[5], r[6], fmt_duration(r[7]), r[8]))
+            playing = r[0] == self.playing_track_id
+            self.tree.insert("", "end", iid=str(r[0]), tags=("playing",) if playing else (), values=(
+                "▶" if playing else "", r[1], r[2], r[3] or "", r[4], r[5], r[6], fmt_duration(r[7]), r[8]))
         shown = f"{len(rows)} van {total}" if total > len(rows) else str(total)
         self.count_label.config(text=f"{shown} nummers")
 
     def selected_ids(self):
         return [int(i) for i in self.tree.selection()]
+
+    def mark_playing_track(self, track_id):
+        """Werk uitsluitend de oude en nieuwe rij bij; verander de selectie niet."""
+        old_id = self.playing_track_id
+        self.playing_track_id = track_id
+        for item_id, playing in ((old_id, False), (track_id, True)):
+            if item_id is not None and self.tree.exists(str(item_id)):
+                self.tree.set(str(item_id), "playing", "▶" if playing else "")
+                self.tree.item(str(item_id), tags=("playing",) if playing else ())
 
     def preview_selected_cover(self, event=None):
         ids = self.selected_ids()
@@ -1229,6 +1243,7 @@ class App(tk.Tk):
         self.pq_index = -1
         self.pq_active = True
         self.pq_coord = None
+        self.mark_playing_track(None)
         self.set_status("Afspelen starten...")
         def resolve():
             coord = self.coordinator(device)
@@ -1240,6 +1255,7 @@ class App(tk.Tk):
     def play_index(self, index):
         if not self.pq_active or self.pq_coord is None:
             return
+        self.mark_playing_track(None)
         if index >= len(self.pq_ids):
             self.pq_active = False
             self.pq_gen += 1
@@ -1273,6 +1289,7 @@ class App(tk.Tk):
     def track_started(self, gen, index, label):
         if gen != self.pq_gen or not self.pq_active:
             return
+        self.mark_playing_track(self.pq_ids[index])
         self.set_status(f"Speelt nu ({index + 1}/{len(self.pq_ids)}): {label}")
         self.after(250, lambda: self.poll_playback(gen))
     def poll_playback(self, gen):
@@ -1311,6 +1328,7 @@ class App(tk.Tk):
         coord = self.pq_coord
         self.pq_active = False
         self.pq_gen += 1
+        self.mark_playing_track(None)
         if coord is not None:
             def action():
                 coord.stop()
