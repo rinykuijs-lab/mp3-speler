@@ -360,6 +360,7 @@ class App(tk.Tk):
         self.scanning = False
         self.pq_ids, self.pq_index, self.pq_gen = [], -1, 0
         self.pq_active, self.pq_was_playing, self.pq_coord = False, False, None
+        self.detail_track_id = None
 
         self.build_ui()
         self.refresh_artists()
@@ -409,17 +410,40 @@ class App(tk.Tk):
         paned.add(left, weight=1)
 
         right = ttk.Frame(paned)
-        self.tree = ttk.Treeview(right, columns=[c[0] for c in COLUMNS], show="headings",
+        content = ttk.PanedWindow(right, orient="horizontal")
+        content.pack(fill="both", expand=True)
+        list_frame = ttk.Frame(content)
+        self.tree = ttk.Treeview(list_frame, columns=[c[0] for c in COLUMNS], show="headings",
                                  selectmode="extended")
         for key, head, width, _ in COLUMNS:
             self.tree.heading(key, text=head, command=lambda k=key: self.sort_by(k))
             self.tree.column(key, width=width, anchor="e" if key in ("track", "year", "duration") else "w")
-        sb2 = ttk.Scrollbar(right, command=self.tree.yview)
+        sb2 = ttk.Scrollbar(list_frame, command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb2.set)
         self.tree.pack(side="left", fill="both", expand=True)
         sb2.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda e: self.play_library())
         self.tree.bind("<<TreeviewSelect>>", self.preview_selected_cover)
+        content.add(list_frame, weight=5)
+
+        self.details = ttk.LabelFrame(content, text="Geselecteerd nummer", padding=10)
+        self.detail_photo = None
+        self.detail_cover = ttk.Label(self.details, text="Geen album art", anchor="center")
+        self.detail_cover.pack(fill="x", pady=(0, 10))
+        self.detail_labels = {}
+        for field in ("Titel", "Artiest", "Album", "Albumartiest", "Track", "Jaar", "Genre", "Duur", "Bestand"):
+            line = ttk.Frame(self.details)
+            line.pack(fill="x", anchor="w", pady=2)
+            ttk.Label(line, text=f"{field}:", width=13, anchor="nw").pack(side="left", anchor="nw")
+            value = ttk.Label(line, text="", wraplength=250, justify="left", anchor="nw")
+            value.pack(side="left", fill="x", expand=True, anchor="nw")
+            self.detail_labels[field] = value
+        detail_actions = ttk.Frame(self.details)
+        detail_actions.pack(fill="x", pady=(10, 0))
+        ttk.Button(detail_actions, text="Tags bewerken...", command=self.edit_detail_tags).pack(fill="x", pady=2)
+        ttk.Button(detail_actions, text="Album art kiezen...", command=self.choose_detail_cover).pack(fill="x", pady=2)
+        ttk.Button(detail_actions, text="Album art verwijderen", command=self.remove_detail_cover).pack(fill="x", pady=2)
+        content.add(self.details, weight=1)
         paned.add(right, weight=4)
 
         bottom = ttk.Frame(parent)
@@ -456,6 +480,7 @@ class App(tk.Tk):
         self.pl_tree.configure(yscrollcommand=sb.set)
         self.pl_tree.pack(side="top", fill="both", expand=True)
         self.pl_tree.bind("<Double-1>", lambda e: self.play_playlist())
+        self.pl_tree.bind("<<TreeviewSelect>>", self.preview_selected_playlist_track)
         row = ttk.Frame(right)
         row.pack(fill="x", pady=4)
         for text, cmd in (("Omhoog", lambda: self.move_item(-1)), ("Omlaag", lambda: self.move_item(1)),
@@ -611,7 +636,54 @@ class App(tk.Tk):
     def preview_selected_cover(self, event=None):
         ids = self.selected_ids()
         if ids:
-            self.show_cover(ids[0])
+            self.show_track_details(ids[0])
+        else:
+            self.clear_track_details()
+
+    def preview_selected_playlist_track(self, event=None):
+        selection = self.pl_tree.selection()
+        if not selection:
+            self.clear_track_details()
+            return
+        row = self.conn.execute("SELECT track_id FROM playlist_items WHERE id=?", (int(selection[0]),)).fetchone()
+        if row:
+            self.show_track_details(row[0])
+
+    def clear_track_details(self):
+        self.detail_track_id = None
+        for value in self.detail_labels.values():
+            value.configure(text="")
+        self.detail_photo = None
+        self.detail_cover.configure(image="", text="Geen selectie")
+
+    def show_track_details(self, track_id):
+        row = self.conn.execute(
+            "SELECT title, artist, album, albumartist, track_no, year, genre, duration, path "
+            "FROM tracks WHERE id=?", (track_id,)).fetchone()
+        if not row:
+            self.clear_track_details()
+            return
+        self.detail_track_id = track_id
+        fields = ("Titel", "Artiest", "Album", "Albumartiest", "Track", "Jaar", "Genre", "Duur", "Bestand")
+        for field, value in zip(fields, row):
+            if field == "Track":
+                value = value or ""
+            elif field == "Duur":
+                value = fmt_duration(value)
+            self.detail_labels[field].configure(text=value or "")
+        cover, _ = get_cover(row[8])
+        if cover:
+            try:
+                image = Image.open(BytesIO(cover)).convert("RGB")
+                image.thumbnail((240, 240))
+                self.detail_photo = ImageTk.PhotoImage(image)
+                self.detail_cover.configure(image=self.detail_photo, text="")
+            except Exception:
+                self.detail_photo = None
+                self.detail_cover.configure(image="", text="Ongeldige album art")
+        else:
+            self.detail_photo = None
+            self.detail_cover.configure(image="", text="Geen album art")
 
     def show_cover(self, track_id, label=None):
         row = self.conn.execute("SELECT path FROM tracks WHERE id=?", (track_id,)).fetchone()
@@ -619,7 +691,7 @@ class App(tk.Tk):
         if cover:
             try:
                 image = Image.open(BytesIO(cover)).convert("RGB")
-                image.thumbnail((88, 88))
+                image.thumbnail((112, 112))
                 self.cover_photo = ImageTk.PhotoImage(image)
                 self.cover_preview.configure(image=self.cover_photo, text="")
             except Exception:
@@ -631,8 +703,8 @@ class App(tk.Tk):
         if label is not None:
             self.now_playing.configure(text=label)
 
-    def choose_cover(self):
-        ids = self.selected_ids()
+    def choose_cover(self, ids=None):
+        ids = self.selected_ids() if ids is None else ids
         if not ids:
             messagebox.showinfo("MP3 Manager", "Selecteer eerst één of meer nummers.")
             return
@@ -654,13 +726,25 @@ class App(tk.Tk):
             return
         self.write_covers(ids, cover, "image/jpeg")
 
-    def remove_cover(self):
-        ids = self.selected_ids()
+    def choose_detail_cover(self):
+        if self.detail_track_id is None:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst een nummer.")
+            return
+        self.choose_cover([self.detail_track_id])
+
+    def remove_cover(self, ids=None):
+        ids = self.selected_ids() if ids is None else ids
         if not ids:
             messagebox.showinfo("MP3 Manager", "Selecteer eerst één of meer nummers.")
             return
         if messagebox.askyesno("Album art verwijderen", f"Album art verwijderen uit {len(ids)} bestand(en)?"):
             self.write_covers(ids, None, None)
+
+    def remove_detail_cover(self):
+        if self.detail_track_id is None:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst een nummer.")
+            return
+        self.remove_cover([self.detail_track_id])
 
     def write_covers(self, ids, image_bytes, mime):
         files = self.conn.execute(
@@ -680,7 +764,10 @@ class App(tk.Tk):
             conn.close()
 
             def done():
-                self.preview_selected_cover()
+                if self.detail_track_id is not None:
+                    self.show_track_details(self.detail_track_id)
+                if self.pq_active and self.pq_index >= 0 and self.pq_ids[self.pq_index] in ids:
+                    self.show_cover(self.pq_ids[self.pq_index], self.now_playing.cget("text"))
                 if errors:
                     messagebox.showerror("MP3 Manager", "Sommige covers konden niet worden bijgewerkt:\n" +
                                          "\n".join(errors[:10]))
@@ -691,10 +778,19 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ tags
     def edit_tags(self):
-        ids = self.selected_ids()
+        self.edit_tag_ids(self.selected_ids())
+
+    def edit_detail_tags(self):
+        if self.detail_track_id is None:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst een nummer.")
+            return
+        self.edit_tag_ids([self.detail_track_id])
+
+    def edit_tag_ids(self, ids):
         if not ids:
             messagebox.showinfo("MP3 Manager", "Selecteer eerst nummers.")
             return
+        detail_id = self.detail_track_id
         marks = ",".join("?" * len(ids))
         cur = self.conn.execute(
             f"SELECT id, path, artist, album, albumartist, title, track_no, year, genre FROM tracks "
@@ -734,6 +830,8 @@ class App(tk.Tk):
             def done():
                 self.refresh_artists()
                 self.refresh_tracks()
+                if detail_id is not None:
+                    self.show_track_details(detail_id)
                 if errors:
                     messagebox.showerror("MP3 Manager", "Fouten:\n" + "\n".join(errors[:10]))
                 self.set_status(f"Tags opgeslagen voor {len(rows) - len(errors)} bestand(en).")
