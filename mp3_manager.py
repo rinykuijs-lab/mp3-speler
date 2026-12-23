@@ -381,7 +381,8 @@ class App(tk.Tk):
         self.build_library(lib)
         self.build_playlists(pls)
         self.build_sonos_bar()
-        ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken").pack(fill="x", side="bottom")
+        self.status_label_widget = ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken")
+        self.status_label_widget.pack(fill="x", side="bottom")
 
     def build_library(self, parent):
         bar = ttk.Frame(parent)
@@ -496,7 +497,7 @@ class App(tk.Tk):
         ttk.Button(bar, text="Zoek Sonos", command=self.find_sonos).pack(side="left")
         self.speaker_box = ttk.Combobox(bar, state="readonly", width=36)
         self.speaker_box.pack(side="left", padx=6)
-        self.speaker_box.bind("<<ComboboxSelected>>", lambda e: self.load_volume())
+        self.speaker_box.bind("<<ComboboxSelected>>", lambda e: self.load_volume_controls())
         for text, cmd in (("⏮", "previous"), ("⏯ Pauze/Hervat", "toggle"), ("⏭", "next"), ("⏹", "stop")):
             ttk.Button(bar, text=text, command=lambda c=cmd: self.transport(c)).pack(side="left", padx=2)
         ttk.Label(bar, text="Volume").pack(side="left", padx=(16, 4))
@@ -508,6 +509,10 @@ class App(tk.Tk):
         self.cover_preview.pack(side="right", padx=(10, 4))
         self.now_playing = ttk.Label(bar, text="", width=28, wraplength=190)
         self.now_playing.pack(side="right", padx=4)
+        self.member_volume_area = ttk.LabelFrame(self, text="Volume per speaker / stereopaar", padding=6)
+        self.member_volume_rows = ttk.Frame(self.member_volume_area)
+        self.member_volume_rows.pack(fill="x")
+        self.member_volume_controls = {}
 
     # ------------------------------------------------------------ bibliotheek
     def set_status(self, text):
@@ -981,31 +986,73 @@ class App(tk.Tk):
             try:
                 found = discover(timeout=5) or []
                 devices = sorted((d for d in found if d.is_visible), key=lambda d: d.player_name.casefold())
-                self.post("call", lambda: self.devices_found(devices))
+                targets = self.build_sonos_targets(devices)
+                self.post("call", lambda: self.devices_found(devices, targets))
             except Exception as exc:
                 self.post("call", lambda: messagebox.showerror("MP3 Manager", f"Zoeken mislukt:\n{exc}"))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def devices_found(self, devices):
+    @staticmethod
+    def visible_group_members(group):
+        """Hide bonded stereo partners; Sonos exposes each stereo pair as one visible room."""
+        return sorted((member for member in group.members if member.is_visible),
+                      key=lambda member: (member.player_name.casefold(), member.ip_address))
+
+    def build_sonos_targets(self, devices):
+        targets, groups = [], {}
+        for device in devices:
+            targets.append({"name": f"Speaker: {device.player_name} ({device.ip_address})",
+                            "device": device, "group_id": None})
+            group = device.group
+            if group is not None and len(self.visible_group_members(group)) > 1:
+                groups[group.uid] = group
+        for group in groups.values():
+            members = self.visible_group_members(group)
+            targets.append({
+                "name": "Groep: " + " + ".join(member.player_name for member in members),
+                "device": group.coordinator,
+                "group_id": group.uid,
+                "members": frozenset(member.ip_address for member in group.members),
+            })
+        return sorted(targets, key=lambda target: target["name"].casefold())
+
+    def devices_found(self, devices, targets):
         self.devices = devices
-        self.speaker_box["values"] = [f"{d.player_name} ({d.ip_address})" for d in devices]
-        if devices:
+        self.sonos_targets = targets
+        self.speaker_box["values"] = [target["name"] for target in targets]
+        if targets:
             self.speaker_box.current(0)
-            self.set_status(f"{len(devices)} Sonos-speaker(s) gevonden.")
-            self.load_volume()
+            self.set_status(f"{len(devices)} speaker(s) en {len(targets) - len(devices)} groep(en) gevonden.")
+            self.load_volume_controls()
         else:
+            self.speaker_box.set("")
+            self.member_volume_area.pack_forget()
             self.set_status("Geen Sonos gevonden. Zitten pc en Sonos op hetzelfde netwerk?")
 
-    def current_device(self):
+    def current_target(self):
         i = self.speaker_box.current()
-        if i < 0 or i >= len(self.devices):
-            return None
-        return self.devices[i]
+        targets = getattr(self, "sonos_targets", [])
+        return targets[i] if 0 <= i < len(targets) else None
+
+    def current_device(self):
+        target = self.current_target()
+        return target["device"] if target else None
 
     def coordinator(self, device):
         group = device.group
         return group.coordinator if group else device
+
+    @staticmethod
+    def resolve_group(target):
+        group = target["device"].group
+        if group is None:
+            raise ValueError("De Sonos-groep is niet meer beschikbaar. Zoek opnieuw.")
+        if target["group_id"] is not None and (
+                group.uid != target["group_id"]
+                or frozenset(member.ip_address for member in group.members) != target["members"]):
+            raise ValueError("De Sonos-groep is gewijzigd. Zoek opnieuw.")
+        return group
 
     def run_sonos(self, action, error_prefix="Sonos"):
         device = self.current_device()
@@ -1021,23 +1068,101 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def load_volume(self):
-        device = self.current_device()
-        if device is None:
+    def load_volume_controls(self):
+        target = self.current_target()
+        if target is None:
             return
+        for child in self.member_volume_rows.winfo_children():
+            child.destroy()
+        self.member_volume_controls.clear()
+        self.member_volume_area.pack_forget()
 
         def worker():
             try:
-                vol = device.volume
-                self.post("call", lambda: self.volume.set(vol))
-            except Exception:
-                pass
+                if target["group_id"] is not None:
+                    group = self.resolve_group(target)
+                    volume = group.volume
+                    members = [(member, member.volume) for member in self.visible_group_members(group)]
+                else:
+                    volume = target["device"].volume
+                    members = []
+                self.post("call", lambda: self.update_volume_controls(target, volume, members))
+            except Exception as exc:
+                message = f"Volume ophalen mislukt: {exc}"
+                self.post("call", lambda message=message: self.set_status(message))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_volume_controls(self, target, volume, members):
+        if self.current_target() is not target:
+            return
+        self.volume.set(volume)
+        for child in self.member_volume_rows.winfo_children():
+            child.destroy()
+        self.member_volume_controls.clear()
+        if not members:
+            self.member_volume_area.pack_forget()
+            return
+        for member, member_volume in members:
+            row = ttk.Frame(self.member_volume_rows)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=member.player_name, width=22).pack(side="left", anchor="w")
+            value = ttk.Label(row, text=f"{int(member_volume)}%", width=5, anchor="e")
+            slider = ttk.Scale(
+                row, from_=0, to=100, orient="horizontal",
+                command=lambda amount, ip=member.ip_address: self.member_volume_changed(ip, amount),
+            )
+            slider.set(member_volume)
+            slider.pack(side="left", fill="x", expand=True, padx=8)
+            value.pack(side="right")
+            slider.bind("<ButtonRelease-1>", lambda event, ip=member.ip_address: self.apply_member_volume(ip))
+            self.member_volume_controls[member.ip_address] = (slider, value, target)
+        self.member_volume_area.pack(fill="x", padx=6, pady=(0, 4), before=self.status_label_widget)
+
+    def member_volume_changed(self, ip_address, value):
+        controls = self.member_volume_controls.get(ip_address)
+        if controls:
+            controls[1].configure(text=f"{int(float(value))}%")
+
+    def apply_member_volume(self, ip_address):
+        controls = self.member_volume_controls.get(ip_address)
+        if not controls or self.current_target() is not controls[2]:
+            return
+        target = controls[2]
+        amount = int(float(controls[0].get()))
+        self.set_status(f"Volume van speaker instellen op {amount}%...")
+
+        def worker():
+            try:
+                group = self.resolve_group(target)
+                member = next(m for m in self.visible_group_members(group) if m.ip_address == ip_address)
+                member.volume = amount
+                message = f"Volume van {member.player_name} ingesteld op {amount}% ."
+            except Exception as exc:
+                message = f"Volume per speaker instellen mislukt: {exc}"
+            self.post("call", lambda: self.set_status(message))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def apply_volume(self, event=None):
+        target = self.current_target()
+        if target is None:
+            return
         vol = int(float(self.volume.get()))
-        self.run_sonos(lambda d: setattr(d, "volume", vol), "Volume instellen")
+        self.set_status(f"Volume instellen op {vol}%...")
+
+        def worker():
+            try:
+                if target["group_id"] is not None:
+                    self.resolve_group(target).volume = vol
+                else:
+                    target["device"].volume = vol
+                message = f"Volume ingesteld op {vol}% voor {target['name']}."
+            except Exception as exc:
+                message = f"Volume instellen mislukt: {exc}"
+            self.post("call", lambda: self.set_status(message))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # De afspeellijst wordt volledig door dit programma beheerd: de Sonos-wachtrij
     # wordt niet gebruikt. Elk nummer wordt los gestart met play_uri; zodra de Sonos
