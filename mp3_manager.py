@@ -5,6 +5,7 @@ Vereist:  pip install -r requirements.txt  (soco, mutagen, Pillow)
 """
 import os
 import queue
+import random
 import re
 import socket
 import sqlite3
@@ -472,6 +473,7 @@ class App(tk.Tk):
         ttk.Button(bottom, text="Album art verwijderen", command=self.remove_cover).pack(side="left")
         ttk.Button(bottom, text="Toevoegen aan playlist...", command=self.add_to_playlist).pack(side="left", padx=6)
         ttk.Button(bottom, text="Afspelen op Sonos", command=self.play_library).pack(side="left")
+        ttk.Button(bottom, text="Willekeurig afspelen", command=self.shuffle_library).pack(side="left", padx=6)
 
     def build_playlists(self, parent):
         paned = ttk.PanedWindow(parent, orient="horizontal")
@@ -505,7 +507,8 @@ class App(tk.Tk):
         for text, cmd in (("Omhoog", lambda: self.move_item(-1)), ("Omlaag", lambda: self.move_item(1)),
                           ("Verwijder uit lijst", self.remove_items),
                           ("Exporteer M3U...", self.export_m3u),
-                          ("Afspelen op Sonos", self.play_playlist)):
+                          ("Afspelen op Sonos", self.play_playlist),
+                          ("Willekeurig afspelen", self.shuffle_playlist)):
             ttk.Button(row, text=text, command=cmd).pack(side="left", padx=(0, 6))
         paned.add(right, weight=4)
 
@@ -1345,6 +1348,14 @@ class App(tk.Tk):
             sel = [i for i in (int(x) for x in self.tree.get_children()) if i in set(sel)]
         self.play_ids(sel)
 
+    def shuffle_library(self):
+        selected = set(self.tree.selection())
+        items = self.tree.get_children()
+        # Een enkele selectie is meestal het huidige nummer, niet een beperking.
+        ids = [int(item) for item in items if len(selected) < 2 or item in selected]
+        random.shuffle(ids)
+        self.play_ids(ids)
+
     def play_playlist(self):
         items = [int(i) for i in self.pl_tree.get_children()]
         if not items:
@@ -1356,6 +1367,21 @@ class App(tk.Tk):
         mapping = dict(self.conn.execute(
             f"SELECT id, track_id FROM playlist_items WHERE id IN ({marks})", items))
         self.play_ids([mapping[i] for i in items])
+
+    def shuffle_playlist(self):
+        playlist = self.current_playlist()
+        if not playlist:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst een playlist.")
+            return
+        selected = {int(item) for item in self.pl_tree.selection()}
+        rows = self.conn.execute(
+            "SELECT i.id, i.track_id FROM playlist_items i "
+            "JOIN tracks t ON t.id=i.track_id WHERE i.playlist_id=? ORDER BY i.pos, i.id",
+            (playlist[0],),
+        )
+        ids = [track_id for item_id, track_id in rows if len(selected) < 2 or item_id in selected]
+        random.shuffle(ids)
+        self.play_ids(ids)
 
     def on_close(self):
         if self.http is not None:
