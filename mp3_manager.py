@@ -284,6 +284,20 @@ def fmt_duration(seconds):
     return f"{seconds // 60}:{seconds % 60:02d}" if seconds else ""
 
 
+def sonos_time_seconds(value):
+    """Zet Sonos-tijden zoals 0:03:42 om; onbekende waarden blijven None."""
+    try:
+        parts = str(value).split(":")
+        if len(parts) != 3:
+            return None
+        hours, minutes, seconds = (int(part) for part in parts)
+        if hours < 0 or not 0 <= minutes < 60 or not 0 <= seconds < 60:
+            return None
+        return hours * 3600 + minutes * 60 + seconds
+    except (TypeError, ValueError):
+        return None
+
+
 # ---------------------------------------------------------------------- GUI
 class TagDialog(tk.Toplevel):
     def __init__(self, parent, rows):
@@ -1260,27 +1274,39 @@ class App(tk.Tk):
         if gen != self.pq_gen or not self.pq_active:
             return
         self.set_status(f"Speelt nu ({index + 1}/{len(self.pq_ids)}): {label}")
-        self.after(1500, lambda: self.poll_playback(gen))
+        self.after(250, lambda: self.poll_playback(gen))
     def poll_playback(self, gen):
         if gen != self.pq_gen or not self.pq_active:
             return
         coord = self.pq_coord
+        expected = f"/t/{self.pq_ids[self.pq_index]}.mp3"
         def worker():
             try:
                 state = coord.get_current_transport_info()["current_transport_state"]
-                self.post("call", lambda: self.handle_state(gen, state))
+                finished = False
+                if state == "STOPPED":
+                    try:
+                        info = coord.get_current_track_info()
+                        position = sonos_time_seconds(info.get("position"))
+                        duration = sonos_time_seconds(info.get("duration"))
+                        uri = info.get("uri", "")
+                        finished = bool(uri.split("?", 1)[0].endswith(expected) and duration
+                                        and position and position >= max(1, duration - 1))
+                    except Exception:
+                        pass
+                self.post("call", lambda: self.handle_state(gen, state, finished))
             except Exception:
                 self.post("call", lambda: self.after(2000, lambda: self.poll_playback(gen)))
         threading.Thread(target=worker, daemon=True).start()
-    def handle_state(self, gen, state):
+    def handle_state(self, gen, state, finished=False):
         if gen != self.pq_gen or not self.pq_active:
             return
         if state == "PLAYING":
             self.pq_was_playing = True
-        elif state == "STOPPED" and self.pq_was_playing:
+        elif state == "STOPPED" and (self.pq_was_playing or finished):
             self.play_index(self.pq_index + 1)
             return
-        self.after(2000, lambda: self.poll_playback(gen))
+        self.after(1000, lambda: self.poll_playback(gen))
     def stop_playback(self):
         coord = self.pq_coord
         self.pq_active = False
