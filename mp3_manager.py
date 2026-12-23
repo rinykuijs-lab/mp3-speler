@@ -1,7 +1,7 @@
 """MP3 Manager: bibliotheek (32.000+ bestanden), playlists, tags en Sonos-weergave.
 
 Gebruik:  python mp3_manager.py
-Vereist:  pip install -r requirements.txt  (soco, mutagen)
+Vereist:  pip install -r requirements.txt  (soco, mutagen, Pillow)
 """
 import os
 import queue
@@ -10,14 +10,17 @@ import socket
 import sqlite3
 import threading
 import tkinter as tk
+from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from PIL import Image, ImageTk
 from mutagen import File as MutagenFile
 from mutagen.easyid3 import EasyID3
-from mutagen.id3 import ID3NoHeaderError
+from mutagen.id3 import APIC, ID3, ID3NoHeaderError
 from soco import discover
+from soco.data_structures import DidlMusicTrack, DidlResource, to_didl_string
 
 DB_PATH = Path(__file__).with_name("library.db")
 PORT = 8766
@@ -150,6 +153,31 @@ def write_tags(path, changes):
     tags.save(path)
 
 
+def get_cover(path):
+    """Haal de eerste ingesloten MP3-hoesafbeelding op als (bytes, MIME-type)."""
+    try:
+        tags = ID3(path)
+        pictures = tags.getall("APIC")
+        if pictures:
+            picture = pictures[0]
+            return picture.data, picture.mime or "image/jpeg"
+    except Exception:
+        pass
+    return None, None
+
+
+def set_cover(path, image_bytes, mime):
+    """Vervang of verwijder ingesloten album art zonder audiogegevens te wijzigen."""
+    try:
+        tags = ID3(path)
+    except ID3NoHeaderError:
+        tags = ID3()
+    tags.delall("APIC")
+    if image_bytes:
+        tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=image_bytes))
+    tags.save(path, v2_version=3)
+
+
 # ------------------------------------------------------------ http (voor Sonos)
 class TrackHandler(BaseHTTPRequestHandler):
     """Serveert /t/<id>.mp3 vanuit de database, met Range-ondersteuning."""
@@ -172,6 +200,26 @@ class TrackHandler(BaseHTTPRequestHandler):
         return Path(row[0]) if row else None
 
     def _send(self, head_only=False):
+        cover_match = re.fullmatch(r"/cover/(\d+)\.(?:jpg|jpeg)", self.path.split("?", 1)[0])
+        if cover_match:
+            conn = sqlite3.connect(DB_PATH)
+            try:
+                row = conn.execute("SELECT path FROM tracks WHERE id=?", (int(cover_match.group(1)),)).fetchone()
+            finally:
+                conn.close()
+            cover, mime = get_cover(row[0]) if row else (None, None)
+            if not cover:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(cover)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(cover)
+            return
+
         audio_file = self._lookup()
         if audio_file is None or not audio_file.is_file():
             self.send_error(404)
@@ -371,11 +419,14 @@ class App(tk.Tk):
         self.tree.pack(side="left", fill="both", expand=True)
         sb2.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda e: self.play_library())
+        self.tree.bind("<<TreeviewSelect>>", self.preview_selected_cover)
         paned.add(right, weight=4)
 
         bottom = ttk.Frame(parent)
         bottom.pack(fill="x", pady=4)
         ttk.Button(bottom, text="Tags bewerken...", command=self.edit_tags).pack(side="left")
+        ttk.Button(bottom, text="Album art kiezen...", command=self.choose_cover).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Album art verwijderen", command=self.remove_cover).pack(side="left")
         ttk.Button(bottom, text="Toevoegen aan playlist...", command=self.add_to_playlist).pack(side="left", padx=6)
         ttk.Button(bottom, text="Afspelen op Sonos", command=self.play_library).pack(side="left")
 
@@ -427,6 +478,11 @@ class App(tk.Tk):
         self.volume = ttk.Scale(bar, from_=0, to=100, orient="horizontal", length=180)
         self.volume.pack(side="left")
         self.volume.bind("<ButtonRelease-1>", self.apply_volume)
+        self.cover_photo = None
+        self.cover_preview = ttk.Label(bar, text="Geen hoes", anchor="center", width=12)
+        self.cover_preview.pack(side="right", padx=(10, 4))
+        self.now_playing = ttk.Label(bar, text="", width=28, wraplength=190)
+        self.now_playing.pack(side="right", padx=4)
 
     # ------------------------------------------------------------ bibliotheek
     def set_status(self, text):
@@ -551,6 +607,87 @@ class App(tk.Tk):
 
     def selected_ids(self):
         return [int(i) for i in self.tree.selection()]
+
+    def preview_selected_cover(self, event=None):
+        ids = self.selected_ids()
+        if ids:
+            self.show_cover(ids[0])
+
+    def show_cover(self, track_id, label=None):
+        row = self.conn.execute("SELECT path FROM tracks WHERE id=?", (track_id,)).fetchone()
+        cover, _ = get_cover(row[0]) if row else (None, None)
+        if cover:
+            try:
+                image = Image.open(BytesIO(cover)).convert("RGB")
+                image.thumbnail((88, 88))
+                self.cover_photo = ImageTk.PhotoImage(image)
+                self.cover_preview.configure(image=self.cover_photo, text="")
+            except Exception:
+                self.cover_photo = None
+                self.cover_preview.configure(image="", text="Ongeldige hoes")
+        else:
+            self.cover_photo = None
+            self.cover_preview.configure(image="", text="Geen hoes")
+        if label is not None:
+            self.now_playing.configure(text=label)
+
+    def choose_cover(self):
+        ids = self.selected_ids()
+        if not ids:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst één of meer nummers.")
+            return
+        path = filedialog.askopenfilename(
+            title="Kies album art", filetypes=[("Afbeeldingen", "*.jpg *.jpeg *.png *.webp *.bmp *.gif"),
+                                               ("Alle bestanden", "*.*")])
+        if not path:
+            return
+        try:
+            with Image.open(path) as source:
+                source.seek(0)
+                image = source.convert("RGB")
+                image.thumbnail((1200, 1200))
+                out = BytesIO()
+                image.save(out, format="JPEG", quality=90, optimize=True)
+                cover = out.getvalue()
+        except Exception as exc:
+            messagebox.showerror("MP3 Manager", f"Afbeelding openen mislukt:\n{exc}")
+            return
+        self.write_covers(ids, cover, "image/jpeg")
+
+    def remove_cover(self):
+        ids = self.selected_ids()
+        if not ids:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst één of meer nummers.")
+            return
+        if messagebox.askyesno("Album art verwijderen", f"Album art verwijderen uit {len(ids)} bestand(en)?"):
+            self.write_covers(ids, None, None)
+
+    def write_covers(self, ids, image_bytes, mime):
+        files = self.conn.execute(
+            f"SELECT id, path FROM tracks WHERE id IN ({','.join('?' for _ in ids)})", ids).fetchall()
+        self.set_status(f"Album art bijwerken voor {len(files)} bestand(en)...")
+
+        def worker():
+            conn = connect()
+            errors = []
+            for tid, path in files:
+                try:
+                    set_cover(path, image_bytes, mime)
+                    conn.execute("UPDATE tracks SET mtime=? WHERE id=?", (os.path.getmtime(path), tid))
+                except Exception as exc:
+                    errors.append(f"{os.path.basename(path)}: {exc}")
+            conn.commit()
+            conn.close()
+
+            def done():
+                self.preview_selected_cover()
+                if errors:
+                    messagebox.showerror("MP3 Manager", "Sommige covers konden niet worden bijgewerkt:\n" +
+                                         "\n".join(errors[:10]))
+                self.set_status(f"Album art bijgewerkt voor {len(files) - len(errors)} bestand(en).")
+            self.post("call", done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------------------------------------------ tags
     def edit_tags(self):
@@ -812,7 +949,8 @@ class App(tk.Tk):
             try:
                 action()
             except Exception as exc:
-                self.post("call", lambda: self.set_status(f"{error_prefix} mislukt: {exc}"))
+                message = f"{error_prefix} mislukt: {exc}"
+                self.post("call", lambda message=message: self.set_status(message))
         threading.Thread(target=worker, daemon=True).start()
     def transport(self, command):
         if not self.pq_ids or self.pq_coord is None:
@@ -876,12 +1014,23 @@ class App(tk.Tk):
         self.pq_was_playing = False
         tid = self.pq_ids[index]
         coord = self.pq_coord
-        row = self.conn.execute("SELECT artist, title FROM tracks WHERE id=?", (tid,)).fetchone() or ("", "")
-        label = f"{row[0]} - {row[1]}".strip(" -")
+        row = self.conn.execute("SELECT artist, title, album FROM tracks WHERE id=?", (tid,)).fetchone() or ("", "", "")
+        artist, title, album = row
+        label = f"{artist} - {title}".strip(" -")
+        self.show_cover(tid, f"Nu: {label}")
+        track_path = self.conn.execute("SELECT path FROM tracks WHERE id=?", (tid,)).fetchone()[0]
+        cover, _ = get_cover(track_path)
         self.set_status(f"Nummer {index + 1}/{len(self.pq_ids)} starten: {label}")
         def action():
-            coord.play_uri(f"http://{lan_ip()}:{PORT}/t/{tid}.mp3", title=row[1] or label,
-                           mime_type="audio/mpeg")
+            base_url = f"http://{lan_ip()}:{PORT}"
+            uri = f"{base_url}/t/{tid}.mp3"
+            cover_url = f"{base_url}/cover/{tid}.jpg"
+            item = DidlMusicTrack(
+                title=title or label, parent_id="0", item_id=f"MP3Manager/{tid}",
+                resources=[DidlResource(uri, protocol_info="http-get:*:audio/mpeg:*")],
+                artist=artist, album=album, album_art_uri=cover_url if cover else "",
+            )
+            coord.play_uri(uri, meta=to_didl_string(item), mime_type="audio/mpeg")
             self.post("call", lambda: self.track_started(gen, index, label))
         self.bg(action, "Afspelen")
     def track_started(self, gen, index, label):
