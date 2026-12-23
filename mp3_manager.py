@@ -25,7 +25,7 @@ from soco.data_structures import DidlMusicTrack, DidlResource, to_didl_string
 
 DB_PATH = Path(__file__).with_name("library.db")
 PORT = 8766
-MAX_ROWS = 5000        # maximaal aantal rijen in de lijst (zoeken/filteren om te verfijnen)
+TRACK_BATCH_SIZE = 500  # houd de interface responsief bij grote bibliotheken
 UNKNOWN = "(onbekend)"
 
 COLUMNS = [  # (key, kop, breedte, sql-sortering)
@@ -63,6 +63,53 @@ def connect():
     return conn
 
 
+def normalized_path(path):
+    """Bewaar een absoluut pad met de scheidingstekens van het platform."""
+    return os.path.abspath(os.path.normpath(path))
+
+
+def path_key(path):
+    """Vergelijk Windows-paden onafhankelijk van hoofdletters en slashes."""
+    return os.path.normcase(normalized_path(path))
+
+
+def is_within(path, root):
+    try:
+        return os.path.commonpath((path, root)) == root
+    except ValueError:  # Verschillende schijven op Windows.
+        return False
+
+
+def normalize_library_paths(conn):
+    """Voeg dubbele paden samen zonder playlistitems of bestanden te verwijderen."""
+    with conn:
+        tracks = conn.execute("SELECT id, path FROM tracks ORDER BY id").fetchall()
+        keepers = {}
+        for track_id, path in tracks:
+            key = path_key(path)
+            if key in keepers:
+                conn.execute("UPDATE playlist_items SET track_id=? WHERE track_id=?",
+                             (keepers[key], track_id))
+                conn.execute("DELETE FROM tracks WHERE id=?", (track_id,))
+            else:
+                keepers[key] = track_id
+        # Eerst dubbelen verwijderen: anders kan de unieke padindex updates blokkeren.
+        for track_id, path in tracks:
+            if keepers[path_key(path)] == track_id:
+                new_path = normalized_path(path)
+                if new_path != path:
+                    conn.execute("UPDATE tracks SET path=? WHERE id=?", (new_path, track_id))
+
+        folders = [row[0] for row in conn.execute("SELECT path FROM folders")]
+        normalized_folders = {}
+        for folder in folders:
+            normalized_folders.setdefault(path_key(folder), normalized_path(folder))
+        if set(folders) != set(normalized_folders.values()):
+            conn.execute("DELETE FROM folders")
+            conn.executemany("INSERT INTO folders(path) VALUES(?)",
+                             ((folder,) for folder in normalized_folders.values()))
+
+
 def first(tags, key):
     value = tags.get(key) if tags else None
     return str(value[0]).strip() if value else ""
@@ -98,21 +145,35 @@ def read_file_info(path):
 def scan_folders(folders, progress):
     """Incrementele scan; draait in een thread met een eigen databaseverbinding."""
     conn = connect()
-    known = {p: m for p, m in conn.execute("SELECT path, mtime FROM tracks")}
-    seen, added, count = set(), 0, 0
+    known = {path_key(p): (p, m) for p, m in conn.execute("SELECT path, mtime FROM tracks")}
+    seen, added, count, failed = set(), 0, 0, set()
+
+    def walk_error(exc):
+        if exc.filename:
+            failed.add(path_key(exc.filename))
+        else:
+            failed.update(path_key(folder) for folder in folders)
+
     for folder in folders:
-        for dirpath, _, files in os.walk(folder):
+        folder = normalized_path(folder)
+        for dirpath, _, files in os.walk(folder, onerror=walk_error):
             for name in files:
                 if not name.lower().endswith(".mp3"):
                     continue
-                path = os.path.join(dirpath, name)
-                seen.add(path)
+                path = normalized_path(os.path.join(dirpath, name))
+                key = path_key(path)
+                if key in seen:
+                    continue
+                seen.add(key)
                 try:
                     mtime = os.path.getmtime(path)
                 except OSError:
                     continue
                 count += 1
-                if known.get(path) != mtime:
+                previous = known.get(key)
+                if previous is None or previous[1] != mtime:
+                    if previous is not None:
+                        path = previous[0]
                     info = read_file_info(path)
                     conn.execute(
                         """INSERT INTO tracks(path, mtime, artist, album, albumartist, title,
@@ -128,10 +189,13 @@ def scan_folders(folders, progress):
                 if count % 200 == 0:
                     progress(f"Scannen... {count} bestanden ({added} nieuw/gewijzigd)")
     # verwijder bestanden die niet meer bestaan binnen de gescande mappen
-    roots = tuple(os.path.normcase(os.path.abspath(f)) for f in folders)
+    roots = tuple(path_key(f) for f in folders)
     removed = 0
     for tid, path in conn.execute("SELECT id, path FROM tracks").fetchall():
-        if path not in seen and os.path.normcase(path).startswith(roots):
+        key = path_key(path)
+        if (key not in seen and any(is_within(key, root) for root in roots)
+                and not any(is_within(key, root) for root in failed)
+                and not os.path.exists(path)):
             conn.execute("DELETE FROM tracks WHERE id=?", (tid,))
             conn.execute("DELETE FROM playlist_items WHERE track_id=?", (tid,))
             removed += 1
@@ -366,6 +430,7 @@ class App(tk.Tk):
         self.title("MP3 Manager")
         self.geometry("1280x760")
         self.conn = connect()
+        normalize_library_paths(self.conn)
         self.sort_key, self.sort_desc = "artist", False
         self.filter = None            # None | (artist, None) | (artist, album)
         self.artist_nodes = {}        # iid -> (artist, album|None)
@@ -377,6 +442,8 @@ class App(tk.Tk):
         self.pq_active, self.pq_was_playing, self.pq_coord = False, False, None
         self.playing_track_id = None
         self.detail_track_id = None
+        self._track_rows = []
+        self._track_load_job = None
 
         self.build_ui()
         self.refresh_artists()
@@ -563,7 +630,10 @@ class App(tk.Tk):
     def add_folder(self):
         folder = filedialog.askdirectory(title="Kies je muziekmap")
         if folder:
-            self.conn.execute("INSERT OR IGNORE INTO folders(path) VALUES(?)", (folder,))
+            folder = normalized_path(folder)
+            existing = (path_key(row[0]) for row in self.conn.execute("SELECT path FROM folders"))
+            if path_key(folder) not in existing:
+                self.conn.execute("INSERT INTO folders(path) VALUES(?)", (folder,))
             self.conn.commit()
             self.start_scan([folder])
 
@@ -585,8 +655,9 @@ class App(tk.Tk):
                 result = scan_folders(folders, lambda m: self.post("status", m))
                 self.post("scan_done", result)
             except Exception as exc:
-                self.post("call", lambda: (setattr(self, "scanning", False),
-                                           messagebox.showerror("MP3 Manager", f"Scan mislukt:\n{exc}")))
+                message = f"Scan mislukt:\n{exc}"
+                self.post("call", lambda message=message: (setattr(self, "scanning", False),
+                                                           messagebox.showerror("MP3 Manager", message)))
 
         threading.Thread(target=worker, daemon=True).start()
         self.set_status("Scannen gestart...")
@@ -635,6 +706,12 @@ class App(tk.Tk):
         self.refresh_tracks()
 
     def refresh_tracks(self):
+        if self._search_job:
+            self.after_cancel(self._search_job)
+            self._search_job = None
+        if self._track_load_job:
+            self.after_cancel(self._track_load_job)
+            self._track_load_job = None
         where, args = [], []
         if self.filter:
             where.append("artist=?")
@@ -647,15 +724,23 @@ class App(tk.Tk):
             args.append(f"%{word}%")
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         order = next(c[3] for c in COLUMNS if c[0] == self.sort_key).format(d="DESC" if self.sort_desc else "")
-        total = self.conn.execute("SELECT COUNT(*) FROM tracks" + clause, args).fetchone()[0]
-        rows = self.conn.execute(f"{SELECT}{clause} ORDER BY {order} LIMIT {MAX_ROWS}", args).fetchall()
+        self._track_rows = self.conn.execute(f"{SELECT}{clause} ORDER BY {order}", args).fetchall()
         self.tree.delete(*self.tree.get_children())
-        for r in rows:
+        self.load_track_batch(0)
+
+    def load_track_batch(self, start):
+        end = min(start + TRACK_BATCH_SIZE, len(self._track_rows))
+        for r in self._track_rows[start:end]:
             playing = r[0] == self.playing_track_id
             self.tree.insert("", "end", iid=str(r[0]), tags=("playing",) if playing else (), values=(
                 "▶" if playing else "", r[1], r[2], r[3] or "", r[4], r[5], r[6], fmt_duration(r[7]), r[8]))
-        shown = f"{len(rows)} van {total}" if total > len(rows) else str(total)
-        self.count_label.config(text=f"{shown} nummers")
+        total = len(self._track_rows)
+        if end < total:
+            self.count_label.config(text=f"{end} van {total} nummers laden...")
+            self._track_load_job = self.after(1, lambda: self.load_track_batch(end))
+        else:
+            self.count_label.config(text=f"{total} nummers")
+            self._track_load_job = None
 
     def selected_ids(self):
         return [int(i) for i in self.tree.selection()]
@@ -1341,18 +1426,18 @@ class App(tk.Tk):
     def play_library(self):
         sel = [int(i) for i in self.tree.selection()]
         if len(sel) == 1:  # speel de zichtbare lijst vanaf de selectie
-            visible = [int(i) for i in self.tree.get_children()]
+            visible = [row[0] for row in self._track_rows]
             start = visible.index(sel[0])
             sel = visible[start:]
         else:
-            sel = [i for i in (int(x) for x in self.tree.get_children()) if i in set(sel)]
+            selected = set(sel)
+            sel = [row[0] for row in self._track_rows if row[0] in selected]
         self.play_ids(sel)
 
     def shuffle_library(self):
-        selected = set(self.tree.selection())
-        items = self.tree.get_children()
+        selected = {int(item) for item in self.tree.selection()}
         # Een enkele selectie is meestal het huidige nummer, niet een beperking.
-        ids = [int(item) for item in items if len(selected) < 2 or item in selected]
+        ids = [row[0] for row in self._track_rows if len(selected) < 2 or row[0] in selected]
         random.shuffle(ids)
         self.play_ids(ids)
 
