@@ -432,8 +432,8 @@ class App(tk.Tk):
         self.conn = connect()
         normalize_library_paths(self.conn)
         self.sort_key, self.sort_desc = "artist", False
-        self.filter = None            # None | (artist, None) | (artist, album)
-        self.artist_nodes = {}        # iid -> (artist, album|None)
+        self.filter = None            # None | (artist|None, album|None)
+        self.artist_nodes = {}        # iid -> filter
         self.devices = []
         self.http = None
         self.msgs = queue.Queue()
@@ -484,11 +484,21 @@ class App(tk.Tk):
         paned.pack(fill="both", expand=True)
 
         left = ttk.Frame(paned)
-        self.artist_tree = ttk.Treeview(left, show="tree", selectmode="browse")
-        sb = ttk.Scrollbar(left, command=self.artist_tree.yview)
+        browse_bar = ttk.Frame(left)
+        browse_bar.pack(fill="x", pady=(0, 4))
+        ttk.Label(browse_bar, text="Tonen:").pack(side="left", padx=(0, 4))
+        self.browse_mode = ttk.Combobox(browse_bar, values=("Artiesten", "Albums"),
+                                        state="readonly", width=12)
+        self.browse_mode.current(0)
+        self.browse_mode.pack(side="left", fill="x", expand=True)
+        self.browse_mode.bind("<<ComboboxSelected>>", self.change_browse_mode)
+        tree_frame = ttk.Frame(left)
+        tree_frame.pack(fill="both", expand=True)
+        self.artist_tree = ttk.Treeview(tree_frame, show="tree", selectmode="browse")
+        sb = ttk.Scrollbar(tree_frame, command=self.artist_tree.yview)
         self.artist_tree.configure(yscrollcommand=sb.set)
-        self.artist_tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        self.artist_tree.pack(side="left", fill="both", expand=True)
         self.artist_tree.bind("<<TreeviewSelect>>", self.on_artist_select)
         self.artist_tree.bind("<<TreeviewOpen>>", self.on_artist_open)
         paned.add(left, weight=1)
@@ -662,18 +672,30 @@ class App(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
         self.set_status("Scannen gestart...")
 
+    def change_browse_mode(self, event=None):
+        self.refresh_artists()
+        self.refresh_tracks()
+
     def refresh_artists(self):
         self.artist_tree.delete(*self.artist_tree.get_children())
         self.artist_nodes.clear()
         self.artist_tree.insert("", "end", iid="all", text="Alle muziek")
         self.artist_nodes["all"] = None
-        rows = self.conn.execute(
-            "SELECT artist, COUNT(*) FROM tracks GROUP BY artist ORDER BY artist COLLATE NOCASE").fetchall()
-        for i, (artist, n) in enumerate(rows):
-            iid = f"a{i}"
-            self.artist_nodes[iid] = (artist, None)
-            self.artist_tree.insert("", "end", iid=iid, text=f"{artist or UNKNOWN} ({n})")
-            self.artist_tree.insert(iid, "end", iid=f"{iid}_dummy", text="...")
+        if self.browse_mode.get() == "Albums":
+            rows = self.conn.execute(
+                "SELECT album, COUNT(*) FROM tracks GROUP BY album ORDER BY album COLLATE NOCASE")
+            for i, (album, n) in enumerate(rows):
+                iid = f"album{i}"
+                self.artist_nodes[iid] = (None, album)
+                self.artist_tree.insert("", "end", iid=iid, text=f"{album or UNKNOWN} ({n})")
+        else:
+            rows = self.conn.execute(
+                "SELECT artist, COUNT(*) FROM tracks GROUP BY artist ORDER BY artist COLLATE NOCASE")
+            for i, (artist, n) in enumerate(rows):
+                iid = f"a{i}"
+                self.artist_nodes[iid] = (artist, None)
+                self.artist_tree.insert("", "end", iid=iid, text=f"{artist or UNKNOWN} ({n})")
+                self.artist_tree.insert(iid, "end", iid=f"{iid}_dummy", text="...")
         self.filter = None
 
     def on_artist_open(self, event):
@@ -714,8 +736,9 @@ class App(tk.Tk):
             self._track_load_job = None
         where, args = [], []
         if self.filter:
-            where.append("artist=?")
-            args.append(self.filter[0])
+            if self.filter[0] is not None:
+                where.append("artist=?")
+                args.append(self.filter[0])
             if self.filter[1] is not None:
                 where.append("album=?")
                 args.append(self.filter[1])
