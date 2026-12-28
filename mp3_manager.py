@@ -508,7 +508,8 @@ class App(tk.Tk):
         content.pack(fill="both", expand=True)
         list_frame = ttk.Frame(content)
         self.tree = ttk.Treeview(list_frame, columns=["playing"] + [c[0] for c in COLUMNS], show="headings",
-                                 selectmode="extended")
+                                 displaycolumns=("playing", "track", "title", "duration", "artist", "album",
+                                                 "year", "genre", "path"), selectmode="extended")
         self.tree.heading("playing", text="▶")
         self.tree.column("playing", width=32, minwidth=32, stretch=False, anchor="center")
         self.tree.tag_configure("playing", background="#d9edf7")
