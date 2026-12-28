@@ -428,7 +428,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("MP3 Manager")
-        self.geometry("1280x760")
+        self.geometry("1664x760")
         self.conn = connect()
         normalize_library_paths(self.conn)
         self.sort_key, self.sort_desc = "artist", False
@@ -542,6 +542,27 @@ class App(tk.Tk):
         ttk.Button(detail_actions, text="Album art kiezen...", command=self.choose_detail_cover).pack(fill="x", pady=2)
         ttk.Button(detail_actions, text="Album art verwijderen", command=self.remove_detail_cover).pack(fill="x", pady=2)
         content.add(self.details, weight=1)
+
+        def initial_detail_width(event):
+            content.unbind("<Map>")
+
+            def resize():
+                width = content.winfo_width()
+                detail_width = min(self.details.winfo_width() * 4, max(0, width - 300))
+                content.sashpos(0, width - detail_width)
+
+                def redistribute():
+                    middle_width = list_frame.winfo_width()
+                    released = round(self.details.winfo_width() * 0.2)
+                    paned.sashpos(0, paned.sashpos(0) + released)
+                    paned.update_idletasks()
+                    content.sashpos(0, middle_width)
+
+                content.after_idle(redistribute)
+
+            content.after_idle(resize)
+
+        content.bind("<Map>", initial_detail_width)
         paned.add(right, weight=4)
 
         bottom = ttk.Frame(parent)
