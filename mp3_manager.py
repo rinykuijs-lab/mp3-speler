@@ -683,13 +683,15 @@ class App(tk.Tk):
         self.artist_nodes["all"] = None
         if self.browse_mode.get() == "Albums":
             rows = self.conn.execute(
-                "SELECT album, artist, COUNT(*) FROM tracks GROUP BY album, artist "
-                "ORDER BY album COLLATE NOCASE, artist COLLATE NOCASE")
+                "SELECT album, CASE WHEN COUNT(DISTINCT NULLIF(TRIM(artist),'')) > 1 "
+                "THEN 'Diversen' ELSE COALESCE(MAX(NULLIF(TRIM(artist),'')), ?) END, COUNT(*) "
+                "FROM tracks WHERE TRIM(COALESCE(album,'')) <> '' AND LOWER(TRIM(album)) <> LOWER(?) "
+                "GROUP BY album ORDER BY album COLLATE NOCASE", (UNKNOWN, UNKNOWN))
             for i, (album, artist, n) in enumerate(rows):
                 iid = f"album{i}"
-                self.artist_nodes[iid] = (artist, album)
+                self.artist_nodes[iid] = (None, album)
                 self.artist_tree.insert("", "end", iid=iid,
-                                       text=f"{album or UNKNOWN} ({artist or UNKNOWN}) ({n})")
+                                       text=f"{album} ({artist}) ({n})")
         else:
             rows = self.conn.execute(
                 "SELECT artist, COUNT(*) FROM tracks GROUP BY artist ORDER BY artist COLLATE NOCASE")
@@ -707,12 +709,13 @@ class App(tk.Tk):
             self.artist_tree.delete(children[0])
             artist = self.artist_nodes[iid][0]
             for j, (album, n) in enumerate(self.conn.execute(
-                    "SELECT album, COUNT(*) FROM tracks WHERE artist=? GROUP BY album "
-                    "ORDER BY album COLLATE NOCASE", (artist,))):
+                    "SELECT album, COUNT(*) FROM tracks WHERE artist=? "
+                    "AND TRIM(COALESCE(album,'')) <> '' AND LOWER(TRIM(album)) <> LOWER(?) "
+                    "GROUP BY album ORDER BY album COLLATE NOCASE", (artist, UNKNOWN))):
                 cid = f"{iid}_{j}"
                 self.artist_nodes[cid] = (artist, album)
                 self.artist_tree.insert(iid, "end", iid=cid,
-                                       text=f"{album or UNKNOWN} ({artist or UNKNOWN}) ({n})")
+                                       text=f"{album} ({artist or UNKNOWN}) ({n})")
 
     def on_artist_select(self, event):
         sel = self.artist_tree.selection()
