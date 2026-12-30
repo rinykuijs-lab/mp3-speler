@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageGrab, ImageTk
 from mutagen import File as MutagenFile
 from mutagen.easyid3 import EasyID3
 from mutagen.id3 import APIC, ID3, ID3NoHeaderError
@@ -229,6 +229,16 @@ def get_cover(path):
     except Exception:
         pass
     return None, None
+
+
+def encode_cover(source):
+    """Maak van een afbeelding dezelfde JPEG als bij het kiezen van een bestand."""
+    source.seek(0)
+    with source.convert("RGB") as image:
+        image.thumbnail((1200, 1200))
+        out = BytesIO()
+        image.save(out, format="JPEG", quality=90, optimize=True)
+        return out.getvalue()
 
 
 def set_cover(path, image_bytes, mime):
@@ -444,6 +454,12 @@ class App(tk.Tk):
         self.detail_track_id = None
         self._track_rows = []
         self._track_load_job = None
+        self._pending_track_selection = None
+        self._detail_selections = {}
+        self._confirming_track_switch = False
+        self._selected_artist_iid = "all"
+        self._pending_cover = None
+        self._detail_save_in_progress = False
 
         self.build_ui()
         self.refresh_artists()
@@ -528,8 +544,19 @@ class App(tk.Tk):
         self.detail_photo = None
         self.detail_cover = ttk.Label(self.details, text="Geen album art", anchor="center")
         self.detail_cover.pack(fill="x", pady=(0, 10))
+        self.cover_pending_label = ttk.Label(self.details, text="", foreground="#995500", wraplength=250)
+        self.cover_pending_label.pack(fill="x")
+        self.detail_vars = {}
+        self.detail_initial = {}
         self.detail_labels = {}
-        for field in ("Titel", "Artiest", "Album", "Albumartiest", "Track", "Jaar", "Genre", "Duur", "Bestand"):
+        for key, field in TAG_FIELDS:
+            line = ttk.Frame(self.details)
+            line.pack(fill="x", anchor="w", pady=2)
+            ttk.Label(line, text=f"{field}:", width=13, anchor="nw").pack(side="left", anchor="nw")
+            variable = tk.StringVar()
+            ttk.Entry(line, textvariable=variable).pack(side="left", fill="x", expand=True)
+            self.detail_vars[key] = variable
+        for field in ("Duur", "Bestand"):
             line = ttk.Frame(self.details)
             line.pack(fill="x", anchor="w", pady=2)
             ttk.Label(line, text=f"{field}:", width=13, anchor="nw").pack(side="left", anchor="nw")
@@ -538,8 +565,9 @@ class App(tk.Tk):
             self.detail_labels[field] = value
         detail_actions = ttk.Frame(self.details)
         detail_actions.pack(fill="x", pady=(10, 0))
-        ttk.Button(detail_actions, text="Tags bewerken...", command=self.edit_detail_tags).pack(fill="x", pady=2)
+        ttk.Button(detail_actions, text="Tags opslaan", command=self.save_detail_tags).pack(fill="x", pady=2)
         ttk.Button(detail_actions, text="Album art kiezen...", command=self.choose_detail_cover).pack(fill="x", pady=2)
+        ttk.Button(detail_actions, text="Album art plakken", command=self.paste_detail_cover).pack(fill="x", pady=2)
         ttk.Button(detail_actions, text="Album art verwijderen", command=self.remove_detail_cover).pack(fill="x", pady=2)
         content.add(self.details, weight=1)
 
@@ -569,6 +597,7 @@ class App(tk.Tk):
         bottom.pack(fill="x", pady=4)
         ttk.Button(bottom, text="Tags bewerken...", command=self.edit_tags).pack(side="left")
         ttk.Button(bottom, text="Album art kiezen...", command=self.choose_cover).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Album art plakken", command=self.paste_cover).pack(side="left", padx=(0, 6))
         ttk.Button(bottom, text="Album art verwijderen", command=self.remove_cover).pack(side="left")
         ttk.Button(bottom, text="Toevoegen aan playlist...", command=self.add_to_playlist).pack(side="left", padx=6)
         ttk.Button(bottom, text="Afspelen op Sonos", command=self.play_library).pack(side="left")
@@ -698,7 +727,8 @@ class App(tk.Tk):
         self.refresh_artists()
         self.refresh_tracks()
 
-    def refresh_artists(self):
+    def refresh_artists(self, preserve_filter=False):
+        previous_filter = self.filter if preserve_filter else None
         self.artist_tree.delete(*self.artist_tree.get_children())
         self.artist_nodes.clear()
         self.artist_tree.insert("", "end", iid="all", text="Alle muziek")
@@ -723,6 +753,33 @@ class App(tk.Tk):
                 self.artist_tree.insert("", "end", iid=iid, text=f"{artist or UNKNOWN} ({n})")
                 self.artist_tree.insert(iid, "end", iid=f"{iid}_dummy", text="...")
         self.filter = None
+        if preserve_filter:
+            for iid, node_filter in list(self.artist_nodes.items()):
+                if node_filter == previous_filter:
+                    self.filter = node_filter
+                    self.artist_tree.selection_set(iid)
+                    self.artist_tree.focus(iid)
+                    break
+                if (previous_filter and previous_filter[0] is not None
+                        and previous_filter[1] is not None
+                        and node_filter == (previous_filter[0], None)):
+                    self.artist_tree.focus(iid)
+                    self.on_artist_open(None)
+                    self.artist_tree.item(iid, open=True)
+                    for child in self.artist_tree.get_children(iid):
+                        if self.artist_nodes.get(child) == previous_filter:
+                            self.filter = previous_filter
+                            self.artist_tree.selection_set(child)
+                            self.artist_tree.focus(child)
+                            break
+                    break
+            if not self.artist_tree.selection():
+                self.artist_tree.selection_set("all")
+                self.artist_tree.focus("all")
+        elif not self.artist_tree.selection():
+            self.artist_tree.selection_set("all")
+            self.artist_tree.focus("all")
+        self._selected_artist_iid = self.artist_tree.selection()[0]
 
     def on_artist_open(self, event):
         iid = self.artist_tree.focus()
@@ -741,9 +798,24 @@ class App(tk.Tk):
 
     def on_artist_select(self, event):
         sel = self.artist_tree.selection()
-        if sel:
-            self.filter = self.artist_nodes.get(sel[0])
-            self.refresh_tracks()
+        if not sel:
+            return
+        selected_iid = sel[0]
+        selected_filter = self.artist_nodes.get(selected_iid)
+        if selected_filter == self.filter:
+            self._selected_artist_iid = selected_iid
+            return
+        if not self.confirm_detail_changes_discard():
+            restore_iid = self._selected_artist_iid
+            if not self.artist_tree.exists(restore_iid):
+                restore_iid = "all"
+            self.artist_tree.selection_set(restore_iid)
+            self.artist_tree.focus(restore_iid)
+            return
+        self.clear_track_details()
+        self._selected_artist_iid = selected_iid
+        self.filter = selected_filter
+        self.refresh_tracks(select_first=True)
 
     def schedule_search(self):
         if self._search_job:
@@ -755,7 +827,7 @@ class App(tk.Tk):
         self.sort_key = key
         self.refresh_tracks()
 
-    def refresh_tracks(self):
+    def refresh_tracks(self, preserve_selection=None, select_first=False):
         if self._search_job:
             self.after_cancel(self._search_job)
             self._search_job = None
@@ -776,8 +848,22 @@ class App(tk.Tk):
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         order = next(c[3] for c in COLUMNS if c[0] == self.sort_key).format(d="DESC" if self.sort_desc else "")
         self._track_rows = self.conn.execute(f"{SELECT}{clause} ORDER BY {order}", args).fetchall()
+        available = {r[0] for r in self._track_rows}
+        if (preserve_selection and not set(preserve_selection).issubset(available)
+                and (self.filter or self.search.get())):
+            # Gewijzigde tags kunnen buiten het actieve filter of de zoekopdracht vallen.
+            self.filter = None
+            self.artist_tree.selection_set("all")
+            self.artist_tree.focus("all")
+            self.search.set("")
+            self.refresh_tracks(preserve_selection)
+            return
+        selection = preserve_selection or ([self._track_rows[0][0]] if select_first and self._track_rows else [])
+        self._pending_track_selection = [tid for tid in selection if tid in available] or None
         self.tree.delete(*self.tree.get_children())
         self.load_track_batch(0)
+        if select_first and not self._track_rows:
+            self.clear_track_details()
 
     def load_track_batch(self, start):
         end = min(start + TRACK_BATCH_SIZE, len(self._track_rows))
@@ -785,6 +871,13 @@ class App(tk.Tk):
             playing = r[0] == self.playing_track_id
             self.tree.insert("", "end", iid=str(r[0]), tags=("playing",) if playing else (), values=(
                 "▶" if playing else "", r[1], r[2], r[3] or "", r[4], r[5], r[6], fmt_duration(r[7]), r[8]))
+        if self._pending_track_selection and all(
+                self.tree.exists(str(tid)) for tid in self._pending_track_selection):
+            selected = [str(tid) for tid in self._pending_track_selection]
+            self._pending_track_selection = None
+            self.tree.selection_set(selected)
+            self.tree.focus(selected[0])
+            self.tree.see(selected[0])
         total = len(self._track_rows)
         if end < total:
             self.count_label.config(text=f"{end} van {total} nummers laden...")
@@ -805,28 +898,83 @@ class App(tk.Tk):
                 self.tree.set(str(item_id), "playing", "▶" if playing else "")
                 self.tree.item(str(item_id), tags=("playing",) if playing else ())
 
+    def detail_tags_changed(self):
+        return (self.detail_track_id is not None and (self._pending_cover is not None or any(
+            variable.get().strip() != self.detail_initial.get(key, "")
+            for key, variable in self.detail_vars.items())))
+
+    def restore_detail_selection(self, tree):
+        saved_track, saved_items = self._detail_selections.get(tree, (None, ()))
+        items = [item for item in saved_items if tree.exists(item)] if saved_track == self.detail_track_id else []
+        if tree is self.tree and not items and self.tree.exists(str(self.detail_track_id)):
+            items = [str(self.detail_track_id)]
+        tree.selection_set(items)
+        if items:
+            tree.focus(items[0])
+            tree.see(items[0])
+
+    def confirm_detail_changes_discard(self):
+        if self._detail_save_in_progress:
+            self.set_status("Wacht tot het opslaan is voltooid.")
+            return False
+        if not self.detail_tags_changed():
+            return True
+        self._confirming_track_switch = True
+        try:
+            discard = messagebox.askyesno(
+                "Niet-opgeslagen wijzigingen",
+                "De tags of album art zijn gewijzigd maar niet opgeslagen.\n\n"
+                "Wijzigingen verwerpen en een andere selectie maken?",
+                parent=self)
+        finally:
+            self._confirming_track_switch = False
+        if discard:
+            self._pending_cover = None
+            self.cover_pending_label.configure(text="")
+        return discard
+
+    def select_detail_track(self, track_id, tree):
+        if self._confirming_track_switch:
+            return
+        if track_id != self.detail_track_id and not self.confirm_detail_changes_discard():
+            self.restore_detail_selection(tree)
+            return
+        self._detail_selections[tree] = (track_id, tree.selection())
+        if track_id != self.detail_track_id or not self.detail_tags_changed():
+            self.show_track_details(track_id)
+
     def preview_selected_cover(self, event=None):
         ids = self.selected_ids()
+        if self._pending_track_selection:
+            if not ids:
+                return
+            # Een nieuwe keuze van de gebruiker gaat vóór het herstellen van de oude selectie.
+            self._pending_track_selection = None
         if ids:
-            self.show_track_details(ids[0])
-        else:
+            self.select_detail_track(ids[0], self.tree)
+        elif not self.detail_tags_changed():
             self.clear_track_details()
 
     def preview_selected_playlist_track(self, event=None):
         selection = self.pl_tree.selection()
         if not selection:
-            self.clear_track_details()
+            if not self.detail_tags_changed():
+                self.clear_track_details()
             return
         row = self.conn.execute("SELECT track_id FROM playlist_items WHERE id=?", (int(selection[0]),)).fetchone()
         if row:
-            self.show_track_details(row[0])
+            self.select_detail_track(row[0], self.pl_tree)
 
     def clear_track_details(self):
         self.detail_track_id = None
+        for variable in self.detail_vars.values():
+            variable.set("")
+        self.detail_initial = {}
         for value in self.detail_labels.values():
             value.configure(text="")
         self.detail_photo = None
         self.detail_cover.configure(image="", text="Geen selectie")
+        self.cover_pending_label.configure(text="")
 
     def show_track_details(self, track_id):
         row = self.conn.execute(
@@ -836,14 +984,18 @@ class App(tk.Tk):
             self.clear_track_details()
             return
         self.detail_track_id = track_id
-        fields = ("Titel", "Artiest", "Album", "Albumartiest", "Track", "Jaar", "Genre", "Duur", "Bestand")
-        for field, value in zip(fields, row):
-            if field == "Track":
-                value = value or ""
-            elif field == "Duur":
-                value = fmt_duration(value)
-            self.detail_labels[field].configure(text=value or "")
-        cover, _ = get_cover(row[8])
+        values = {"title": row[0] or "", "artist": row[1] or "", "album": row[2] or "",
+                  "albumartist": row[3] or "", "tracknumber": str(row[4] or ""),
+                  "date": row[5] or "", "genre": row[6] or ""}
+        self.detail_initial = values.copy()
+        for key, value in values.items():
+            self.detail_vars[key].set(value)
+        self.detail_labels["Duur"].configure(text=fmt_duration(row[7]))
+        self.detail_labels["Bestand"].configure(text=row[8] or "")
+        cover = self._pending_cover[1] if self._pending_cover and track_id in self._pending_cover[0] else get_cover(row[8])[0]
+        self.display_detail_cover(cover)
+
+    def display_detail_cover(self, cover):
         if cover:
             try:
                 image = Image.open(BytesIO(cover)).convert("RGB")
@@ -887,16 +1039,32 @@ class App(tk.Tk):
             return
         try:
             with Image.open(path) as source:
-                source.seek(0)
-                image = source.convert("RGB")
-                image.thumbnail((1200, 1200))
-                out = BytesIO()
-                image.save(out, format="JPEG", quality=90, optimize=True)
-                cover = out.getvalue()
+                cover = encode_cover(source)
         except Exception as exc:
             messagebox.showerror("MP3 Manager", f"Afbeelding openen mislukt:\n{exc}")
             return
-        self.write_covers(ids, cover, "image/jpeg")
+        self.stage_cover(ids, cover, "image/jpeg")
+
+    def paste_cover(self, ids=None):
+        ids = self.selected_ids() if ids is None else ids
+        if not ids:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst één of meer nummers.")
+            return
+        try:
+            clipboard = ImageGrab.grabclipboard()
+            if isinstance(clipboard, Image.Image):
+                with clipboard:
+                    cover = encode_cover(clipboard)
+            elif isinstance(clipboard, list) and len(clipboard) == 1:
+                with Image.open(clipboard[0]) as source:
+                    cover = encode_cover(source)
+            else:
+                messagebox.showinfo("MP3 Manager", "Kopieer eerst één afbeelding naar het klembord.")
+                return
+        except Exception as exc:
+            messagebox.showerror("MP3 Manager", f"Afbeelding van klembord lezen mislukt:\n{exc}")
+            return
+        self.stage_cover(ids, cover, "image/jpeg")
 
     def choose_detail_cover(self):
         if self.detail_track_id is None:
@@ -904,13 +1072,19 @@ class App(tk.Tk):
             return
         self.choose_cover([self.detail_track_id])
 
+    def paste_detail_cover(self):
+        if self.detail_track_id is None:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst een nummer.")
+            return
+        self.paste_cover([self.detail_track_id])
+
     def remove_cover(self, ids=None):
         ids = self.selected_ids() if ids is None else ids
         if not ids:
             messagebox.showinfo("MP3 Manager", "Selecteer eerst één of meer nummers.")
             return
         if messagebox.askyesno("Album art verwijderen", f"Album art verwijderen uit {len(ids)} bestand(en)?"):
-            self.write_covers(ids, None, None)
+            self.stage_cover(ids, None, None)
 
     def remove_detail_cover(self):
         if self.detail_track_id is None:
@@ -918,38 +1092,28 @@ class App(tk.Tk):
             return
         self.remove_cover([self.detail_track_id])
 
-    def write_covers(self, ids, image_bytes, mime):
-        files = self.conn.execute(
-            f"SELECT id, path FROM tracks WHERE id IN ({','.join('?' for _ in ids)})", ids).fetchall()
-        self.set_status(f"Album art bijwerken voor {len(files)} bestand(en)...")
-
-        def worker():
-            conn = connect()
-            errors = []
-            for tid, path in files:
-                try:
-                    set_cover(path, image_bytes, mime)
-                    conn.execute("UPDATE tracks SET mtime=? WHERE id=?", (os.path.getmtime(path), tid))
-                except Exception as exc:
-                    errors.append(f"{os.path.basename(path)}: {exc}")
-            conn.commit()
-            conn.close()
-
-            def done():
-                if self.detail_track_id is not None:
-                    self.show_track_details(self.detail_track_id)
-                if self.pq_active and self.pq_index >= 0 and self.pq_ids[self.pq_index] in ids:
-                    self.show_cover(self.pq_ids[self.pq_index], self.now_playing.cget("text"))
-                if errors:
-                    messagebox.showerror("MP3 Manager", "Sommige covers konden niet worden bijgewerkt:\n" +
-                                         "\n".join(errors[:10]))
-                self.set_status(f"Album art bijgewerkt voor {len(files) - len(errors)} bestand(en).")
-            self.post("call", done)
-
-        threading.Thread(target=worker, daemon=True).start()
+    def stage_cover(self, ids, image_bytes, mime):
+        if self._detail_save_in_progress:
+            self.set_status("Wacht tot het opslaan is voltooid.")
+            return
+        if self.detail_track_id not in ids:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst het nummer in de bibliotheek.")
+            return
+        ids = tuple(dict.fromkeys(ids))
+        if (self._pending_cover and set(self._pending_cover[0]) != set(ids)
+                and not messagebox.askyesno("Album art", "De nog niet opgeslagen albumartwijziging voor "
+                                            "een andere selectie vervangen?", parent=self)):
+            return
+        self._pending_cover = (ids, image_bytes, mime)
+        self.display_detail_cover(image_bytes)
+        self.cover_pending_label.configure(text=f"Album art gewijzigd voor {len(ids)} nummer(s); nog niet opgeslagen.")
+        self.set_status("Album art staat klaar. Klik op 'Tags opslaan' om de wijziging te bewaren.")
 
     # ------------------------------------------------------------ tags
     def edit_tags(self):
+        if self._detail_save_in_progress:
+            self.set_status("Wacht tot het opslaan is voltooid.")
+            return
         self.edit_tag_ids(self.selected_ids())
 
     def edit_detail_tags(self):
@@ -957,6 +1121,31 @@ class App(tk.Tk):
             messagebox.showinfo("MP3 Manager", "Selecteer eerst een nummer.")
             return
         self.edit_tag_ids([self.detail_track_id])
+
+    def save_detail_tags(self):
+        if self._detail_save_in_progress:
+            self.set_status("Wacht tot het opslaan is voltooid.")
+            return
+        if self.detail_track_id is None:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst een nummer.")
+            return
+        changes = {key: variable.get().strip() for key, variable in self.detail_vars.items()
+                   if variable.get().strip() != self.detail_initial.get(key, "")}
+        if not changes and self._pending_cover is None:
+            self.set_status("Geen wijzigingen om op te slaan.")
+            return
+        row = self.conn.execute(
+            "SELECT id, path, artist, album, albumartist, title, track_no, year, genre "
+            "FROM tracks WHERE id=?", (self.detail_track_id,)).fetchone()
+        if not row:
+            self.clear_track_details()
+            return
+        tid, path, artist, album, albumartist, title, track_no, year, genre = row
+        track = dict(id=tid, path=path, artist=artist, album=album, albumartist=albumartist,
+                     title=title, tracknumber=str(track_no or ""), date=year, genre=genre)
+        self._detail_save_in_progress = True
+        self.save_tag_rows([track] if changes else [], changes, self.detail_track_id,
+                           pending_cover=self._pending_cover, detail_save=True)
 
     def edit_tag_ids(self, ids):
         if not ids:
@@ -975,38 +1164,86 @@ class App(tk.Tk):
         self.wait_window(dialog)
         if not dialog.result:
             return
-        changes = dialog.result
-        self.set_status(f"Tags schrijven naar {len(rows)} bestand(en)...")
+        self.save_tag_rows(rows, dialog.result, detail_id)
+
+    def save_tag_rows(self, rows, changes, detail_id=None, pending_cover=None, detail_save=False):
+        self.set_status("Wijzigingen opslaan...")
 
         def worker():
-            conn = connect()
             errors = []
-            for r in rows:
-                try:
-                    write_tags(r["path"], changes)
-                    sets = {"mtime": os.path.getmtime(r["path"])}
-                    for key, value in changes.items():
-                        if key == "tracknumber":
-                            sets["track_no"] = parse_track_no(value)
-                        elif key == "date":
-                            sets["year"] = value[:4]
-                        else:
-                            sets[key] = value
-                    conn.execute("UPDATE tracks SET " + ",".join(f"{k}=?" for k in sets) + " WHERE id=?",
-                                 (*sets.values(), r["id"]))
-                except Exception as exc:
-                    errors.append(f"{os.path.basename(r['path'])}: {exc}")
-            conn.commit()
-            conn.close()
+            saved_ids = []
+            covers_saved = []
+            conn = None
+            try:
+                conn = connect()
+                for r in rows:
+                    try:
+                        write_tags(r["path"], changes)
+                        sets = {"mtime": os.path.getmtime(r["path"])}
+                        for key, value in changes.items():
+                            if key == "tracknumber":
+                                sets["track_no"] = parse_track_no(value)
+                            elif key == "date":
+                                sets["year"] = value[:4]
+                            else:
+                                sets[key] = value
+                        conn.execute("UPDATE tracks SET " + ",".join(f"{k}=?" for k in sets) + " WHERE id=?",
+                                     (*sets.values(), r["id"]))
+                        saved_ids.append(r["id"])
+                    except Exception as exc:
+                        errors.append(f"Tags {os.path.basename(r['path'])}: {exc}")
+                if pending_cover:
+                    ids, image_bytes, mime = pending_cover
+                    for tid in ids:
+                        try:
+                            row = conn.execute("SELECT path FROM tracks WHERE id=?", (tid,)).fetchone()
+                            if not row:
+                                raise ValueError("Nummer niet meer in de bibliotheek")
+                            path = row[0]
+                            set_cover(path, image_bytes, mime)
+                            conn.execute("UPDATE tracks SET mtime=? WHERE id=?", (os.path.getmtime(path), tid))
+                            covers_saved.append(tid)
+                        except Exception as exc:
+                            errors.append(f"Album art nummer {tid}: {exc}")
+                conn.commit()
+            except Exception as exc:
+                saved_ids.clear()
+                covers_saved.clear()
+                errors.append(f"Opslaan mislukt: {exc}")
+            finally:
+                if conn is not None:
+                    conn.close()
 
             def done():
-                self.refresh_artists()
-                self.refresh_tracks()
-                if detail_id is not None:
-                    self.show_track_details(detail_id)
+                if detail_save:
+                    self._detail_save_in_progress = False
+                covers_saved_set = set(covers_saved)
+                if pending_cover and self._pending_cover is pending_cover:
+                    remaining = tuple(tid for tid in pending_cover[0] if tid not in covers_saved_set)
+                    self._pending_cover = (remaining, pending_cover[1], pending_cover[2]) if remaining else None
+                    self.cover_pending_label.configure(
+                        text=f"Album art nog niet opgeslagen voor {len(remaining)} nummer(s)." if remaining else "")
+                if self.pq_active and self.pq_index >= 0 and self.pq_ids[self.pq_index] in covers_saved_set:
+                    self.show_cover(self.pq_ids[self.pq_index], self.now_playing.cget("text"))
+                if self.detail_track_id in saved_ids:
+                    row = self.conn.execute(
+                        "SELECT artist, album, albumartist, title, track_no, year, genre FROM tracks WHERE id=?",
+                        (self.detail_track_id,)).fetchone()
+                    if row:
+                        saved = dict(zip(("artist", "album", "albumartist", "title", "tracknumber", "date", "genre"),
+                                         (row[0] or "", row[1] or "", row[2] or "", row[3] or "",
+                                          str(row[4] or ""), row[5] or "", row[6] or "")))
+                        for key in changes:
+                            self.detail_initial[key] = saved[key]
+                if saved_ids:
+                    selected = self.selected_ids()
+                    self.refresh_artists(preserve_filter=True)
+                    self.refresh_tracks(preserve_selection=selected)
                 if errors:
                     messagebox.showerror("MP3 Manager", "Fouten:\n" + "\n".join(errors[:10]))
-                self.set_status(f"Tags opgeslagen voor {len(rows) - len(errors)} bestand(en).")
+                    self.set_status("Niet alle wijzigingen konden worden opgeslagen.")
+                else:
+                    self.set_status("Wijzigingen opgeslagen.")
             self.post("call", done)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1520,6 +1757,12 @@ class App(tk.Tk):
         self.play_ids(ids)
 
     def on_close(self):
+        if self._detail_save_in_progress:
+            messagebox.showinfo("MP3 Manager", "Wacht tot het opslaan is voltooid.")
+            return
+        if self.detail_tags_changed() and not messagebox.askyesno(
+                "Niet-opgeslagen wijzigingen", "Wijzigingen verwerpen en het programma sluiten?", parent=self):
+            return
         if self.http is not None:
             self.http.shutdown()
             self.http.server_close()
