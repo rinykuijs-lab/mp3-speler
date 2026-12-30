@@ -472,16 +472,16 @@ class App(tk.Tk):
     def build_ui(self):
         self.status = tk.StringVar(value="Voeg een map toe om je bibliotheek te scannen.")
         notebook = ttk.Notebook(self)
-        notebook.pack(fill="both", expand=True, padx=6, pady=6)
         lib = ttk.Frame(notebook)
         pls = ttk.Frame(notebook)
         notebook.add(lib, text="Bibliotheek")
         notebook.add(pls, text="Playlists")
         self.build_library(lib)
         self.build_playlists(pls)
-        self.build_sonos_bar()
         self.status_label_widget = ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken")
         self.status_label_widget.pack(fill="x", side="bottom")
+        self.build_sonos_bar()
+        notebook.pack(fill="both", expand=True, padx=6, pady=6)
 
     def build_library(self, parent):
         bar = ttk.Frame(parent)
@@ -594,7 +594,7 @@ class App(tk.Tk):
         paned.add(right, weight=4)
 
         bottom = ttk.Frame(parent)
-        bottom.pack(fill="x", pady=4)
+        bottom.pack(fill="x", side="bottom", pady=4, before=paned)
         ttk.Button(bottom, text="Tags bewerken...", command=self.edit_tags).pack(side="left")
         ttk.Button(bottom, text="Album art kiezen...", command=self.choose_cover).pack(side="left", padx=6)
         ttk.Button(bottom, text="Album art plakken", command=self.paste_cover).pack(side="left", padx=(0, 6))
@@ -631,7 +631,7 @@ class App(tk.Tk):
         self.pl_tree.bind("<Double-1>", lambda e: self.play_playlist())
         self.pl_tree.bind("<<TreeviewSelect>>", self.preview_selected_playlist_track)
         row = ttk.Frame(right)
-        row.pack(fill="x", pady=4)
+        row.pack(fill="x", side="bottom", pady=4, before=self.pl_tree)
         for text, cmd in (("Omhoog", lambda: self.move_item(-1)), ("Omlaag", lambda: self.move_item(1)),
                           ("Verwijder uit lijst", self.remove_items),
                           ("Exporteer M3U...", self.export_m3u),
@@ -641,8 +641,8 @@ class App(tk.Tk):
         paned.add(right, weight=4)
 
     def build_sonos_bar(self):
-        bar = ttk.LabelFrame(self, text="Sonos", padding=6)
-        bar.pack(fill="x", padx=6, pady=(0, 4))
+        bar = self.sonos_bar = ttk.LabelFrame(self, text="Sonos", padding=6)
+        bar.pack(fill="x", side="bottom", padx=6, pady=(0, 4))
         ttk.Button(bar, text="Zoek Sonos", command=self.find_sonos).pack(side="left")
         self.speaker_box = ttk.Combobox(bar, state="readonly", width=36)
         self.speaker_box.pack(side="left", padx=6)
@@ -1521,7 +1521,7 @@ class App(tk.Tk):
             value.pack(side="right")
             slider.bind("<ButtonRelease-1>", lambda event, ip=member.ip_address: self.apply_member_volume(ip))
             self.member_volume_controls[member.ip_address] = (slider, value, target)
-        self.member_volume_area.pack(fill="x", padx=6, pady=(0, 4), before=self.status_label_widget)
+        self.member_volume_area.pack(fill="x", side="bottom", padx=6, pady=(0, 4), after=self.sonos_bar)
 
     def member_volume_changed(self, ip_address, value):
         controls = self.member_volume_controls.get(ip_address)
