@@ -15,6 +15,8 @@ from io import BytesIO
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from PIL import Image, ImageGrab, ImageTk
 from mutagen import File as MutagenFile
@@ -59,6 +61,8 @@ def connect():
         id INTEGER PRIMARY KEY, playlist_id INTEGER NOT NULL, pos INTEGER NOT NULL,
         track_id INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS i_pl_items ON playlist_items(playlist_id, pos);
+    CREATE TABLE IF NOT EXISTS imported_playlists(
+        source_path TEXT PRIMARY KEY, playlist_id INTEGER UNIQUE NOT NULL);
     """)
     return conn
 
@@ -142,11 +146,79 @@ def read_file_info(path):
     return info
 
 
+def import_m3u_playlists(conn, paths, progress):
+    """Importeer iedere bron eenmaal, zonder lokaal bewerkte playlists te overschrijven."""
+    imported = missing = errors = 0
+    tracks = {path_key(path): tid for tid, path in conn.execute("SELECT id, path FROM tracks")}
+    sources = {path_key(path) for (path,) in conn.execute(
+        "SELECT s.source_path FROM imported_playlists s JOIN playlists p ON p.id=s.playlist_id")}
+    names = {name.casefold() for (name,) in conn.execute("SELECT name FROM playlists")}
+    for path in sorted(paths, key=str.casefold):
+        source_key = path_key(path)
+        if source_key in sources:
+            continue
+        progress(f"Playlist importeren: {os.path.basename(path)}")
+        try:
+            with open(path, "rb") as file:
+                data = file.read()
+            if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+                text = data.decode("utf-16")
+            else:
+                try:
+                    text = data.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    text = data.decode("cp1252")
+        except (OSError, UnicodeError):
+            errors += 1
+            continue
+
+        ids = []
+        for line in text.splitlines():
+            entry = line.strip().strip('"')
+            if not entry or entry.startswith("#"):
+                continue
+            if entry.lower().startswith("file:"):
+                url = urlsplit(entry)
+                if url.query or url.fragment:
+                    missing += 1
+                    continue
+                entry = url2pathname(("//" + url.netloc if url.netloc else "") + url.path)
+            elif re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", entry):
+                missing += 1
+                continue
+            if not os.path.isabs(entry):
+                entry = os.path.join(os.path.dirname(path), entry)
+            tid = tracks.get(path_key(entry))
+            if tid is None:
+                missing += 1
+            else:
+                ids.append(tid)
+
+        base = Path(path).stem or "Playlist"
+        name, suffix = base, 2
+        while name.casefold() in names:
+            name = f"{base} ({suffix})"
+            suffix += 1
+        with conn:
+            # Een verwijderde playlist mag bij opnieuw scannen opnieuw worden geïmporteerd.
+            conn.execute("DELETE FROM imported_playlists WHERE source_path=?", (source_key,))
+            pid = conn.execute("INSERT INTO playlists(name) VALUES(?)", (name,)).lastrowid
+            conn.executemany("INSERT INTO playlist_items(playlist_id, pos, track_id) VALUES(?,?,?)",
+                             ((pid, pos, tid) for pos, tid in enumerate(ids, 1)))
+            conn.execute("INSERT INTO imported_playlists(source_path, playlist_id) VALUES(?,?)",
+                         (source_key, pid))
+        sources.add(source_key)
+        names.add(name.casefold())
+        imported += 1
+    return imported, missing, errors
+
+
 def scan_folders(folders, progress):
     """Incrementele scan; draait in een thread met een eigen databaseverbinding."""
     conn = connect()
     known = {path_key(p): (p, m) for p, m in conn.execute("SELECT path, mtime FROM tracks")}
     seen, added, count, failed = set(), 0, 0, set()
+    playlist_paths = set()
 
     def walk_error(exc):
         if exc.filename:
@@ -158,6 +230,9 @@ def scan_folders(folders, progress):
         folder = normalized_path(folder)
         for dirpath, _, files in os.walk(folder, onerror=walk_error):
             for name in files:
+                if name.lower().endswith((".m3u", ".m3u8")):
+                    playlist_paths.add(normalized_path(os.path.join(dirpath, name)))
+                    continue
                 if not name.lower().endswith(".mp3"):
                     continue
                 path = normalized_path(os.path.join(dirpath, name))
@@ -200,8 +275,9 @@ def scan_folders(folders, progress):
             conn.execute("DELETE FROM playlist_items WHERE track_id=?", (tid,))
             removed += 1
     conn.commit()
+    imported, missing, errors = import_m3u_playlists(conn, playlist_paths, progress)
     conn.close()
-    return count, added, removed
+    return count, added, removed, imported, missing, errors
 
 
 def write_tags(path, changes):
@@ -675,10 +751,14 @@ class App(tk.Tk):
                     self.set_status(payload)
                 elif kind == "scan_done":
                     self.scanning = False
-                    count, added, removed = payload
-                    self.set_status(f"Scan klaar: {count} bestanden, {added} nieuw/gewijzigd, {removed} verwijderd.")
+                    count, added, removed, imported, missing, errors = payload
+                    self.set_status(f"Scan klaar: {count} bestanden, {added} nieuw/gewijzigd, {removed} verwijderd; "
+                                    f"{imported} playlists geïmporteerd, {missing} nummers niet gevonden, "
+                                    f"{errors} playlists niet leesbaar.")
                     self.refresh_artists()
                     self.refresh_tracks()
+                    selected = self.current_playlist()
+                    self.refresh_playlists(selected[0] if selected else None)
                 elif kind == "call":
                     payload()
         except queue.Empty:
@@ -1313,6 +1393,7 @@ class App(tk.Tk):
         pl = self.current_playlist()
         if pl and messagebox.askyesno("MP3 Manager", f"Playlist '{pl[1]}' verwijderen?"):
             self.conn.execute("DELETE FROM playlist_items WHERE playlist_id=?", (pl[0],))
+            self.conn.execute("DELETE FROM imported_playlists WHERE playlist_id=?", (pl[0],))
             self.conn.execute("DELETE FROM playlists WHERE id=?", (pl[0],))
             self.conn.commit()
             self.refresh_playlists()
