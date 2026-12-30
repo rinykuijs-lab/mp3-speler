@@ -1082,6 +1082,24 @@ class App(tk.Tk):
         if not self.conn.execute("SELECT 1 FROM tracks WHERE id=?", (track_id,)).fetchone():
             self.set_status("Het huidige nummer staat niet meer in de bibliotheek.")
             return
+        if self.notebook.index("current") == 1:
+            playlist = self.current_playlist()
+            item = self.conn.execute(
+                "SELECT id FROM playlist_items WHERE playlist_id=? AND track_id=? ORDER BY pos LIMIT 1",
+                (playlist[0], track_id)).fetchone() if playlist else None
+            if not item:
+                self.set_status("Het huidige nummer staat niet in de geselecteerde playlist.")
+                return
+            if track_id != self.detail_track_id:
+                if not self.confirm_detail_changes_discard():
+                    return
+                self.clear_track_details()
+            item_id = str(item[0])
+            self.pl_tree.selection_set(item_id)
+            self.pl_tree.focus(item_id)
+            self.pl_tree.see(item_id)
+            self.select_detail_track(track_id, self.pl_tree)
+            return
         if track_id != self.detail_track_id:
             if not self.confirm_detail_changes_discard():
                 return
