@@ -449,6 +449,12 @@ def sonos_time_seconds(value):
         return None
 
 
+def sonos_time_string(seconds):
+    hours, remainder = divmod(max(0, int(seconds)), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
 # ---------------------------------------------------------------------- GUI
 class TagDialog(tk.Toplevel):
     def __init__(self, parent, rows):
@@ -526,6 +532,10 @@ class App(tk.Tk):
         self.scanning = False
         self.pq_ids, self.pq_index, self.pq_gen = [], -1, 0
         self.pq_active, self.pq_was_playing, self.pq_coord = False, False, None
+        self._seek_dragging = False
+        self._seek_in_progress = False
+        self._seek_revision = 0
+        self._playback_duration = 0
         self.playing_track_id = None
         self.detail_track_id = None
         self._track_rows = []
@@ -716,6 +726,16 @@ class App(tk.Tk):
         self.cover_preview.pack(side="right", padx=(10, 4))
         self.now_playing = ttk.Label(bar, text="", width=28, wraplength=190)
         self.now_playing.pack(side="right", padx=4)
+        progress = ttk.Frame(bar)
+        progress.pack(side="bottom", fill="x", pady=(6, 0))
+        self.progress_current = ttk.Label(progress, text="0:00", width=6, anchor="e")
+        self.progress_current.pack(side="left", padx=(0, 6))
+        self.seek_scale = ttk.Scale(progress, from_=0, to=1, orient="horizontal", state="disabled")
+        self.seek_scale.pack(side="left", fill="x", expand=True)
+        self.seek_scale.bind("<ButtonPress-1>", self.begin_seek)
+        self.seek_scale.bind("<ButtonRelease-1>", self.finish_seek)
+        self.progress_total = ttk.Label(progress, text="0:00", width=6, anchor="w")
+        self.progress_total.pack(side="left", padx=(6, 0))
         self.member_volume_area = ttk.LabelFrame(self, text="Volume per speaker / stereopaar", padding=6)
         self.member_volume_rows = ttk.Frame(self.member_volume_area)
         self.member_volume_rows.pack(fill="x")
@@ -1631,6 +1651,69 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def reset_playback_progress(self):
+        self._seek_dragging = False
+        self._seek_in_progress = False
+        self._seek_revision += 1
+        self._playback_duration = 0
+        self.seek_scale.configure(from_=0, to=1, state="disabled")
+        self.seek_scale.set(0)
+        self.progress_current.configure(text="0:00")
+        self.progress_total.configure(text="0:00")
+
+    def begin_seek(self, event=None):
+        if self.pq_active and self._playback_duration > 0 and not self._seek_in_progress:
+            self._seek_dragging = True
+
+    def finish_seek(self, event=None):
+        self._seek_dragging = False
+        if not self.pq_active or self.pq_coord is None or self._playback_duration <= 0:
+            return
+        target = min(self._playback_duration, max(0, int(round(float(self.seek_scale.get())))))
+        self._seek_in_progress = True
+        self._seek_revision += 1
+        revision = self._seek_revision
+        gen = self.pq_gen
+        coord = self.pq_coord
+
+        def worker():
+            try:
+                if gen != self.pq_gen:
+                    return
+                coord.seek(sonos_time_string(target))
+                self.post("call", lambda: self.seek_finished(gen, revision, target))
+            except Exception as exc:
+                message = str(exc)
+                self.post("call", lambda: self.seek_failed(gen, revision, message))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def seek_finished(self, gen, revision, position):
+        if gen != self.pq_gen or revision != self._seek_revision:
+            return
+        self._seek_in_progress = False
+        self.seek_scale.set(position)
+        self.progress_current.configure(text=fmt_duration(position))
+        self.set_status(f"Afspeelpositie: {fmt_duration(position)}.")
+
+    def seek_failed(self, gen, revision, error):
+        if gen != self.pq_gen or revision != self._seek_revision:
+            return
+        self._seek_in_progress = False
+        self.set_status(f"Zoeken in nummer mislukt: {error}")
+        self.after(100, lambda: self.poll_playback(gen))
+
+    def update_playback_progress(self, position, duration):
+        if not duration or position is None:
+            return
+        self._playback_duration = duration
+        self.progress_total.configure(text=fmt_duration(duration))
+        if not self._seek_dragging and not self._seek_in_progress:
+            position = min(position, duration)
+            self.seek_scale.configure(from_=0, to=max(1, duration), state="normal")
+            self.seek_scale.set(position)
+            self.progress_current.configure(text=fmt_duration(position))
+
     # De afspeellijst wordt volledig door dit programma beheerd: de Sonos-wachtrij
     # wordt niet gebruikt. Elk nummer wordt los gestart met play_uri; zodra de Sonos
     # stopt, start het programma zelf het volgende nummer.
@@ -1698,16 +1781,18 @@ class App(tk.Tk):
         if index >= len(self.pq_ids):
             self.pq_active = False
             self.pq_gen += 1
+            self.reset_playback_progress()
             self.set_status("Afspeellijst afgelopen.")
             return
         self.pq_gen += 1
         gen = self.pq_gen
         self.pq_index = index
         self.pq_was_playing = False
+        self.reset_playback_progress()
         tid = self.pq_ids[index]
         coord = self.pq_coord
-        row = self.conn.execute("SELECT artist, title, album FROM tracks WHERE id=?", (tid,)).fetchone() or ("", "", "")
-        artist, title, album = row
+        row = self.conn.execute("SELECT artist, title, album, duration FROM tracks WHERE id=?", (tid,)).fetchone()
+        artist, title, album, duration = row or ("", "", "", 0)
         label = f"{artist} - {title}".strip(" -")
         self.show_cover(tid, f"Nu: {label}")
         track_path = self.conn.execute("SELECT path FROM tracks WHERE id=?", (tid,)).fetchone()[0]
@@ -1719,7 +1804,8 @@ class App(tk.Tk):
             cover_url = f"{base_url}/cover/{tid}.jpg"
             item = DidlMusicTrack(
                 title=title or label, parent_id="0", item_id=f"MP3Manager/{tid}",
-                resources=[DidlResource(uri, protocol_info="http-get:*:audio/mpeg:*")],
+                resources=[DidlResource(uri, protocol_info="http-get:*:audio/mpeg:*",
+                                        duration=sonos_time_string(duration) if duration else None)],
                 artist=artist, album=album, album_art_uri=cover_url if cover else "",
             )
             coord.play_uri(uri, meta=to_didl_string(item), mime_type="audio/mpeg")
@@ -1736,27 +1822,33 @@ class App(tk.Tk):
             return
         coord = self.pq_coord
         expected = f"/t/{self.pq_ids[self.pq_index]}.mp3"
+        seek_revision = self._seek_revision
         def worker():
             try:
                 state = coord.get_current_transport_info()["current_transport_state"]
                 finished = False
-                if state == "STOPPED":
-                    try:
-                        info = coord.get_current_track_info()
+                position = duration = None
+                try:
+                    info = coord.get_current_track_info()
+                    uri = info.get("uri", "").split("?", 1)[0]
+                    if uri.endswith(expected):
                         position = sonos_time_seconds(info.get("position"))
                         duration = sonos_time_seconds(info.get("duration"))
-                        uri = info.get("uri", "")
+                    if state == "STOPPED":
                         finished = bool(uri.split("?", 1)[0].endswith(expected) and duration
                                         and position and position >= max(1, duration - 1))
-                    except Exception:
-                        pass
-                self.post("call", lambda: self.handle_state(gen, state, finished))
+                except Exception:
+                    pass
+                self.post("call", lambda: self.handle_state(
+                    gen, state, finished, position, duration, seek_revision))
             except Exception:
                 self.post("call", lambda: self.after(2000, lambda: self.poll_playback(gen)))
         threading.Thread(target=worker, daemon=True).start()
-    def handle_state(self, gen, state, finished=False):
+    def handle_state(self, gen, state, finished=False, position=None, duration=None, seek_revision=None):
         if gen != self.pq_gen or not self.pq_active:
             return
+        if seek_revision == self._seek_revision:
+            self.update_playback_progress(position, duration)
         if state == "PLAYING":
             self.pq_was_playing = True
         elif state == "STOPPED" and (self.pq_was_playing or finished):
@@ -1768,6 +1860,7 @@ class App(tk.Tk):
         self.pq_active = False
         self.pq_gen += 1
         self.mark_playing_track(None)
+        self.reset_playback_progress()
         if coord is not None:
             def action():
                 coord.stop()
