@@ -722,6 +722,7 @@ class App(tk.Tk):
             entry.pack(side="left", fill="x", expand=True)
             self.detail_vars[key] = variable
             self.detail_entries[key] = entry
+            variable.trace_add("write", self.update_detail_save_button)
         for field in ("Duur", "Bestand"):
             line = ttk.Frame(self.details)
             line.pack(fill="x", anchor="w", pady=2)
@@ -731,10 +732,19 @@ class App(tk.Tk):
             self.detail_labels[field] = value
         detail_actions = ttk.Frame(self.details)
         detail_actions.pack(fill="x", pady=(10, 0))
-        ttk.Button(detail_actions, text="Tags opslaan", command=self.save_detail_tags).pack(fill="x", pady=2)
-        ttk.Button(detail_actions, text="Album art kiezen...", command=self.choose_detail_cover).pack(fill="x", pady=2)
-        ttk.Button(detail_actions, text="Album art plakken", command=self.paste_detail_cover).pack(fill="x", pady=2)
-        ttk.Button(detail_actions, text="Album art verwijderen", command=self.remove_detail_cover).pack(fill="x", pady=2)
+        ttk.Button(detail_actions, text="Selecteer huidig nummer",
+                   command=self.select_playing_track).pack(fill="x", pady=2)
+        self.save_detail_button = ttk.Button(
+            detail_actions, text="Tags opslaan", command=self.save_detail_tags, state="disabled")
+        self.save_detail_button.pack(fill="x", pady=2)
+        cover_actions = ttk.LabelFrame(detail_actions, text="Album art", padding=4)
+        cover_actions.pack(fill="x", pady=(6, 0))
+        for column, (text, command) in enumerate((
+                ("Kiezen", self.choose_detail_cover),
+                ("Plakken", self.paste_detail_cover),
+                ("Verwijderen", self.remove_detail_cover))):
+            cover_actions.columnconfigure(column, weight=1, uniform="cover_actions")
+            ttk.Button(cover_actions, text=text, command=command).grid(row=0, column=column, sticky="ew", padx=2)
 
     def build_playlists(self, parent):
         paned = ttk.PanedWindow(parent, orient="horizontal")
@@ -1064,6 +1074,34 @@ class App(tk.Tk):
     def selected_ids(self):
         return [int(i) for i in self.tree.selection()]
 
+    def select_playing_track(self):
+        track_id = self.playing_track_id
+        if track_id is None:
+            self.set_status("Er wordt geen nummer door MP3 Manager afgespeeld.")
+            return
+        if not self.conn.execute("SELECT 1 FROM tracks WHERE id=?", (track_id,)).fetchone():
+            self.set_status("Het huidige nummer staat niet meer in de bibliotheek.")
+            return
+        if track_id != self.detail_track_id:
+            if not self.confirm_detail_changes_discard():
+                return
+            self.clear_track_details()
+
+        self.notebook.select(0)
+        item = str(track_id)
+        if self._search_job or not any(row[0] == track_id for row in self._track_rows):
+            # Herstel de selectie ook als een zoekopdracht of filter het nummer verbergt.
+            self.refresh_tracks(preserve_selection=[track_id])
+        elif self.tree.exists(item):
+            self._pending_track_selection = None
+            self.tree.selection_set(item)
+            self.tree.focus(item)
+            self.tree.see(item)
+            self.select_detail_track(track_id, self.tree)
+        else:
+            # De rij komt nog mee in een volgende laadbatch.
+            self._pending_track_selection = [track_id]
+
     def mark_playing_track(self, track_id):
         """Werk uitsluitend de oude en nieuwe rij bij; verander de selectie niet."""
         old_id = self.playing_track_id
@@ -1077,6 +1115,12 @@ class App(tk.Tk):
         return (self.detail_track_id is not None and (self._pending_cover is not None or any(
             variable.get().strip() != self.detail_initial.get(key, "")
             for key, variable in self.detail_vars.items())))
+
+    def update_detail_save_button(self, *_):
+        if not hasattr(self, "save_detail_button"):
+            return
+        state = "normal" if self.detail_tags_changed() and not self._detail_save_in_progress else "disabled"
+        self.save_detail_button.configure(state=state)
 
     def restore_detail_selection(self, tree):
         saved_track, saved_items = self._detail_selections.get(tree, (None, ()))
@@ -1165,6 +1209,7 @@ class App(tk.Tk):
         self.detail_photo = None
         self.detail_cover.configure(image="", text="Geen selectie")
         self.cover_pending_label.configure(text="")
+        self.update_detail_save_button()
 
     def show_track_details(self, track_id):
         row = self.conn.execute(
@@ -1186,6 +1231,7 @@ class App(tk.Tk):
         self.detail_labels["Bestand"].configure(text=row[8] or "")
         cover = self._pending_cover[1] if self._pending_cover and track_id in self._pending_cover[0] else get_cover(row[8])[0]
         self.display_detail_cover(cover)
+        self.update_detail_save_button()
 
     def display_detail_cover(self, cover):
         if cover:
@@ -1299,6 +1345,7 @@ class App(tk.Tk):
         self._pending_cover = (ids, image_bytes, mime)
         self.display_detail_cover(image_bytes)
         self.cover_pending_label.configure(text=f"Album art gewijzigd voor {len(ids)} nummer(s); nog niet opgeslagen.")
+        self.update_detail_save_button()
         self.set_status("Album art staat klaar. Klik op 'Tags opslaan' om de wijziging te bewaren.")
 
     # ------------------------------------------------------------ tags
@@ -1336,6 +1383,7 @@ class App(tk.Tk):
         track = dict(id=tid, path=path, artist=artist, album=album, albumartist=albumartist,
                      title=title, tracknumber=str(track_no or ""), date=year, genre=genre)
         self._detail_save_in_progress = True
+        self.update_detail_save_button()
         self.save_tag_rows([track] if changes else [], changes, self.detail_track_id,
                            pending_cover=self._pending_cover, detail_save=True)
 
@@ -1437,6 +1485,7 @@ class App(tk.Tk):
                                           str(row[4] or ""), row[5] or "", row[6] or "")))
                         for key in changes:
                             self.detail_initial[key] = saved[key]
+                self.update_detail_save_button()
                 if saved_ids:
                     selected = self.selected_ids()
                     self.refresh_artists(preserve_filter=True)
