@@ -547,17 +547,27 @@ class App(tk.Tk):
     # ------------------------------------------------------------ opbouw
     def build_ui(self):
         self.status = tk.StringVar(value="Voeg een map toe om je bibliotheek te scannen.")
-        notebook = ttk.Notebook(self)
+        main = self.main_content = ttk.PanedWindow(self, orient="horizontal")
+        main.pack(fill="both", expand=True, padx=6, pady=6)
+        notebook = self.notebook = ttk.Notebook(main)
         lib = ttk.Frame(notebook)
         pls = ttk.Frame(notebook)
         notebook.add(lib, text="Bibliotheek")
         notebook.add(pls, text="Playlists")
         self.build_library(lib)
         self.build_playlists(pls)
+        main.add(notebook, weight=4)
+        self.build_details(main)
+        main.add(self.details, weight=1)
+
+        def initial_detail_width(event):
+            main.unbind("<Map>")
+            main.after_idle(lambda: main.sashpos(0, max(0, main.winfo_width() - 340)))
+
+        main.bind("<Map>", initial_detail_width)
         self.status_label_widget = ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken")
         self.status_label_widget.pack(fill="x", side="bottom")
         self.build_sonos_bar()
-        notebook.pack(fill="both", expand=True, padx=6, pady=6)
 
     def build_library(self, parent):
         bar = ttk.Frame(parent)
@@ -596,10 +606,7 @@ class App(tk.Tk):
         paned.add(left, weight=1)
 
         right = ttk.Frame(paned)
-        content = ttk.PanedWindow(right, orient="horizontal")
-        content.pack(fill="both", expand=True)
-        list_frame = ttk.Frame(content)
-        self.tree = ttk.Treeview(list_frame, columns=["playing"] + [c[0] for c in COLUMNS], show="headings",
+        self.tree = ttk.Treeview(right, columns=["playing"] + [c[0] for c in COLUMNS], show="headings",
                                  displaycolumns=("playing", "track", "title", "duration", "artist", "album",
                                                  "year", "genre", "path"), selectmode="extended")
         self.tree.heading("playing", text="▶")
@@ -608,15 +615,26 @@ class App(tk.Tk):
         for key, head, width, _ in COLUMNS:
             self.tree.heading(key, text=head, command=lambda k=key: self.sort_by(k))
             self.tree.column(key, width=width, anchor="e" if key in ("track", "year", "duration") else "w")
-        sb2 = ttk.Scrollbar(list_frame, command=self.tree.yview)
+        sb2 = ttk.Scrollbar(right, command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb2.set)
         sb2.pack(side="right", fill="y")
         self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<Double-1>", lambda e: self.play_library())
         self.tree.bind("<<TreeviewSelect>>", self.preview_selected_cover)
-        content.add(list_frame, weight=5)
+        paned.add(right, weight=4)
 
-        self.details = ttk.LabelFrame(content, text="Geselecteerd nummer", padding=10)
+        bottom = ttk.Frame(parent)
+        bottom.pack(fill="x", side="bottom", pady=4, before=paned)
+        ttk.Button(bottom, text="Tags bewerken...", command=self.edit_tags).pack(side="left")
+        ttk.Button(bottom, text="Album art kiezen...", command=self.choose_cover).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Album art plakken", command=self.paste_cover).pack(side="left", padx=(0, 6))
+        ttk.Button(bottom, text="Album art verwijderen", command=self.remove_cover).pack(side="left")
+        ttk.Button(bottom, text="Toevoegen aan playlist...", command=self.add_to_playlist).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Afspelen op Sonos", command=self.play_library).pack(side="left")
+        ttk.Button(bottom, text="Willekeurig afspelen", command=self.shuffle_library).pack(side="left", padx=6)
+
+    def build_details(self, parent):
+        self.details = ttk.LabelFrame(parent, text="Geselecteerd nummer", padding=10)
         self.detail_photo = None
         self.detail_cover = ttk.Label(self.details, text="Geen album art", anchor="center")
         self.detail_cover.pack(fill="x", pady=(0, 10))
@@ -645,39 +663,6 @@ class App(tk.Tk):
         ttk.Button(detail_actions, text="Album art kiezen...", command=self.choose_detail_cover).pack(fill="x", pady=2)
         ttk.Button(detail_actions, text="Album art plakken", command=self.paste_detail_cover).pack(fill="x", pady=2)
         ttk.Button(detail_actions, text="Album art verwijderen", command=self.remove_detail_cover).pack(fill="x", pady=2)
-        content.add(self.details, weight=1)
-
-        def initial_detail_width(event):
-            content.unbind("<Map>")
-
-            def resize():
-                width = content.winfo_width()
-                detail_width = min(self.details.winfo_width() * 4, max(0, width - 300))
-                content.sashpos(0, width - detail_width)
-
-                def redistribute():
-                    middle_width = list_frame.winfo_width()
-                    released = round(self.details.winfo_width() * 0.2)
-                    paned.sashpos(0, paned.sashpos(0) + released)
-                    paned.update_idletasks()
-                    content.sashpos(0, middle_width)
-
-                content.after_idle(redistribute)
-
-            content.after_idle(resize)
-
-        content.bind("<Map>", initial_detail_width)
-        paned.add(right, weight=4)
-
-        bottom = ttk.Frame(parent)
-        bottom.pack(fill="x", side="bottom", pady=4, before=paned)
-        ttk.Button(bottom, text="Tags bewerken...", command=self.edit_tags).pack(side="left")
-        ttk.Button(bottom, text="Album art kiezen...", command=self.choose_cover).pack(side="left", padx=6)
-        ttk.Button(bottom, text="Album art plakken", command=self.paste_cover).pack(side="left", padx=(0, 6))
-        ttk.Button(bottom, text="Album art verwijderen", command=self.remove_cover).pack(side="left")
-        ttk.Button(bottom, text="Toevoegen aan playlist...", command=self.add_to_playlist).pack(side="left", padx=6)
-        ttk.Button(bottom, text="Afspelen op Sonos", command=self.play_library).pack(side="left")
-        ttk.Button(bottom, text="Willekeurig afspelen", command=self.shuffle_library).pack(side="left", padx=6)
 
     def build_playlists(self, parent):
         paned = ttk.PanedWindow(parent, orient="horizontal")
