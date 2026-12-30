@@ -712,13 +712,16 @@ class App(tk.Tk):
         self.detail_vars = {}
         self.detail_initial = {}
         self.detail_labels = {}
+        self.detail_entries = {}
         for key, field in TAG_FIELDS:
             line = ttk.Frame(self.details)
             line.pack(fill="x", anchor="w", pady=2)
             ttk.Label(line, text=f"{field}:", width=13, anchor="nw").pack(side="left", anchor="nw")
             variable = tk.StringVar()
-            ttk.Entry(line, textvariable=variable).pack(side="left", fill="x", expand=True)
+            entry = ttk.Entry(line, textvariable=variable, state="disabled")
+            entry.pack(side="left", fill="x", expand=True)
             self.detail_vars[key] = variable
+            self.detail_entries[key] = entry
         for field in ("Duur", "Bestand"):
             line = ttk.Frame(self.details)
             line.pack(fill="x", anchor="w", pady=2)
@@ -1115,6 +1118,13 @@ class App(tk.Tk):
         if track_id != self.detail_track_id or not self.detail_tags_changed():
             self.show_track_details(track_id)
 
+    def clear_details_for_multiple_selection(self, tree, selection):
+        if not self.confirm_detail_changes_discard():
+            self.restore_detail_selection(tree)
+            return
+        self.clear_track_details()
+        self._detail_selections[tree] = (None, tuple(selection))
+
     def preview_selected_cover(self, event=None):
         ids = self.selected_ids()
         if self._pending_track_selection:
@@ -1122,6 +1132,9 @@ class App(tk.Tk):
                 return
             # Een nieuwe keuze van de gebruiker gaat vóór het herstellen van de oude selectie.
             self._pending_track_selection = None
+        if len(ids) > 1:
+            self.clear_details_for_multiple_selection(self.tree, self.tree.selection())
+            return
         if ids:
             self.select_detail_track(ids[0], self.tree)
         elif not self.detail_tags_changed():
@@ -1129,6 +1142,9 @@ class App(tk.Tk):
 
     def preview_selected_playlist_track(self, event=None):
         selection = self.pl_tree.selection()
+        if len(selection) > 1:
+            self.clear_details_for_multiple_selection(self.pl_tree, selection)
+            return
         if not selection:
             if not self.detail_tags_changed():
                 self.clear_track_details()
@@ -1141,6 +1157,8 @@ class App(tk.Tk):
         self.detail_track_id = None
         for variable in self.detail_vars.values():
             variable.set("")
+        for entry in self.detail_entries.values():
+            entry.configure(state="disabled")
         self.detail_initial = {}
         for value in self.detail_labels.values():
             value.configure(text="")
@@ -1156,6 +1174,8 @@ class App(tk.Tk):
             self.clear_track_details()
             return
         self.detail_track_id = track_id
+        for entry in self.detail_entries.values():
+            entry.configure(state="normal")
         values = {"title": row[0] or "", "artist": row[1] or "", "album": row[2] or "",
                   "albumartist": row[3] or "", "tracknumber": str(row[4] or ""),
                   "date": row[5] or "", "genre": row[6] or ""}
