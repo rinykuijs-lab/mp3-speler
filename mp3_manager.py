@@ -69,6 +69,8 @@ def connect():
     CREATE INDEX IF NOT EXISTS i_pl_items ON playlist_items(playlist_id, pos);
     CREATE TABLE IF NOT EXISTS imported_playlists(
         source_path TEXT PRIMARY KEY, playlist_id INTEGER UNIQUE NOT NULL);
+    CREATE TABLE IF NOT EXISTS automatic_playlists(
+        kind TEXT PRIMARY KEY, playlist_id INTEGER UNIQUE NOT NULL);
     """)
     return conn
 
@@ -313,6 +315,48 @@ def get_cover(path):
     return None, None
 
 
+def ensure_no_cover_playlist(conn):
+    """Gebruik een eigen playlist, ook als een gewone playlist al zo heet."""
+    row = conn.execute(
+        "SELECT p.id FROM automatic_playlists a JOIN playlists p ON p.id=a.playlist_id "
+        "WHERE a.kind='no_cover'").fetchone()
+    if row:
+        return row[0]
+    names = {name.casefold() for (name,) in conn.execute("SELECT name FROM playlists")}
+    base = "Zonder album art (automatisch)"
+    name, suffix = base, 2
+    while name.casefold() in names:
+        name = f"{base} ({suffix})"
+        suffix += 1
+    with conn:
+        conn.execute("DELETE FROM automatic_playlists WHERE kind='no_cover'")
+        pid = conn.execute("INSERT INTO playlists(name) VALUES(?)", (name,)).lastrowid
+        conn.execute("INSERT INTO automatic_playlists(kind, playlist_id) VALUES('no_cover', ?)", (pid,))
+    return pid
+
+
+def find_tracks_without_cover(tracks, progress):
+    """Lees uitsluitend ingebedde ID3-afbeeldingen; sla onleesbare bestanden over."""
+    missing, errors = [], 0
+    for index, (track_id, path) in enumerate(tracks, 1):
+        try:
+            before = os.stat(path)
+            try:
+                pictures = ID3(path).getall("APIC")
+            except ID3NoHeaderError:
+                pictures = []
+            after = os.stat(path)
+            if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                raise OSError("Bestand is gewijzigd tijdens het lezen")
+            if not pictures or not pictures[0].data:
+                missing.append((track_id, path))
+        except Exception:
+            errors += 1
+        if index % 500 == 0:
+            progress(f"Album art controleren: {index}/{len(tracks)} bestanden...")
+    return missing, errors
+
+
 def encode_cover(source):
     """Maak van een afbeelding dezelfde JPEG als bij het kiezen van een bestand."""
     source.seek(0)
@@ -529,6 +573,7 @@ class App(tk.Tk):
         self.geometry("1664x760")
         self.conn = connect()
         normalize_library_paths(self.conn)
+        self.no_cover_playlist_id = ensure_no_cover_playlist(self.conn)
         self.sort_key, self.sort_desc = "artist", False
         self.filter = None            # None | (artist|None, album|None)
         self.artist_nodes = {}        # iid -> filter
@@ -550,14 +595,20 @@ class App(tk.Tk):
         self._detail_selections = {}
         self._confirming_track_switch = False
         self._selected_artist_iid = "all"
+        self._displayed_playlist_id = None
         self._pending_cover = None
         self._detail_save_in_progress = False
+        self._cover_revision = 0
+        self._cover_saves = 0
+        self._cover_refreshing = False
+        self._cover_refresh_pending = False
 
         self.build_ui()
         self.refresh_artists()
         self.refresh_tracks()
         self.refresh_playlists()
         self.after(200, self.poll_messages)
+        self.after(100, self.refresh_no_cover_playlist)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ------------------------------------------------------------ opbouw
@@ -683,7 +734,9 @@ class App(tk.Tk):
         left = ttk.Frame(paned)
         self.pl_list = tk.Listbox(left, exportselection=False, width=30)
         self.pl_list.pack(fill="both", expand=True)
-        self.pl_list.bind("<<ListboxSelect>>", lambda e: self.refresh_playlist_items())
+        self.pl_list.bind("<<ListboxSelect>>", self.on_playlist_select)
+        ttk.Button(left, text="Ververs playlist zonder album art",
+                   command=self.refresh_no_cover_playlist).pack(fill="x", pady=4, before=self.pl_list)
         row = ttk.Frame(left)
         row.pack(fill="x", pady=4)
         ttk.Button(row, text="Nieuw", command=self.new_playlist).pack(side="left")
@@ -692,6 +745,8 @@ class App(tk.Tk):
         paned.add(left, weight=1)
 
         right = ttk.Frame(paned)
+        self.playlist_info = ttk.Label(right, text="Geen playlist geselecteerd", anchor="w")
+        self.playlist_info.pack(side="top", fill="x", pady=(0, 4))
         cols = ("artist", "title", "album", "duration")
         self.pl_tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="extended")
         for key, head, w in (("artist", "Artiest", 200), ("title", "Titel", 280),
@@ -767,6 +822,7 @@ class App(tk.Tk):
                     self.refresh_tracks()
                     selected = self.current_playlist()
                     self.refresh_playlists(selected[0] if selected else None)
+                    self.refresh_no_cover_playlist()
                 elif kind == "call":
                     payload()
         except queue.Empty:
@@ -798,6 +854,8 @@ class App(tk.Tk):
             messagebox.showinfo("MP3 Manager", "Er loopt al een scan.")
             return
         self.scanning = True
+        self._cover_revision += 1
+        self._cover_refresh_pending = True
 
         def worker():
             try:
@@ -805,8 +863,11 @@ class App(tk.Tk):
                 self.post("scan_done", result)
             except Exception as exc:
                 message = f"Scan mislukt:\n{exc}"
-                self.post("call", lambda message=message: (setattr(self, "scanning", False),
-                                                           messagebox.showerror("MP3 Manager", message)))
+                def scan_failed(message=message):
+                    self.scanning = False
+                    messagebox.showerror("MP3 Manager", message)
+                    self.refresh_no_cover_playlist()
+                self.post("call", scan_failed)
 
         threading.Thread(target=worker, daemon=True).start()
         self.set_status("Scannen gestart...")
@@ -1268,6 +1329,10 @@ class App(tk.Tk):
 
     def save_tag_rows(self, rows, changes, detail_id=None, pending_cover=None, detail_save=False):
         self.set_status("Wijzigingen opslaan...")
+        self._cover_saves += 1
+        self._cover_revision += 1
+        if self._cover_refreshing:
+            self._cover_refresh_pending = True
 
         def worker():
             errors = []
@@ -1318,6 +1383,12 @@ class App(tk.Tk):
                 if detail_save:
                     self._detail_save_in_progress = False
                 covers_saved_set = set(covers_saved)
+                self._cover_saves -= 1
+                if pending_cover:
+                    if covers_saved:
+                        self.update_no_cover_items(covers_saved, bool(pending_cover[1]))
+                if self._cover_refresh_pending:
+                    self.refresh_no_cover_playlist()
                 if pending_cover and self._pending_cover is pending_cover:
                     remaining = tuple(tid for tid in pending_cover[0] if tid not in covers_saved_set)
                     self._pending_cover = (remaining, pending_cover[1], pending_cover[2]) if remaining else None
@@ -1349,6 +1420,84 @@ class App(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------------------------------------------ playlists
+    def refresh_no_cover_playlist(self):
+        if self.scanning or self._cover_saves or self._cover_refreshing:
+            self._cover_refresh_pending = True
+            return
+        self._cover_refresh_pending = False
+        self._cover_refreshing = True
+        revision = self._cover_revision
+        self.set_status("Album art controleren in de hele bibliotheek...")
+
+        def worker():
+            try:
+                conn = connect()
+                try:
+                    tracks = conn.execute(
+                        "SELECT id, path FROM tracks ORDER BY artist COLLATE NOCASE, "
+                        "album COLLATE NOCASE, track_no, title COLLATE NOCASE, id").fetchall()
+                finally:
+                    conn.close()
+                missing, errors = find_tracks_without_cover(tracks, lambda text: self.post("status", text))
+                self.post("call", lambda: self.finish_no_cover_refresh(revision, missing, errors))
+            except Exception as exc:
+                message = str(exc)
+                self.post("call", lambda message=message: self.finish_no_cover_refresh(revision, None, message))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_no_cover_refresh(self, revision, missing, errors):
+        self._cover_refreshing = False
+        if revision != self._cover_revision or self.scanning or self._cover_saves:
+            self._cover_refresh_pending = True
+        elif missing is None:
+            self.set_status(f"Playlist zonder album art bijwerken mislukt: {errors}")
+        else:
+            current_tracks = dict(self.conn.execute("SELECT id, path FROM tracks"))
+            desired = [tid for tid, path in missing if current_tracks.get(tid) == path]
+            desired_set = set(desired)
+            existing = self.conn.execute(
+                "SELECT id, track_id FROM playlist_items WHERE playlist_id=? ORDER BY pos",
+                (self.no_cover_playlist_id,)).fetchall()
+            existing_ids = {tid for _, tid in existing}
+            with self.conn:
+                self.conn.executemany("DELETE FROM playlist_items WHERE id=?",
+                                      ((iid,) for iid, tid in existing if tid not in desired_set))
+                position = self.conn.execute(
+                    "SELECT COALESCE(MAX(pos), 0) FROM playlist_items WHERE playlist_id=?",
+                    (self.no_cover_playlist_id,)).fetchone()[0]
+                additions = [tid for tid in desired if tid not in existing_ids]
+                self.conn.executemany(
+                    "INSERT INTO playlist_items(playlist_id, pos, track_id) VALUES(?,?,?)",
+                    ((self.no_cover_playlist_id, position + i, tid) for i, tid in enumerate(additions, 1)))
+            if (self.current_playlist() or (None,))[0] == self.no_cover_playlist_id:
+                was_empty = not self.pl_tree.get_children()
+                self.refresh_playlist_items()
+                items = self.pl_tree.get_children()
+                if was_empty and items and self.detail_track_id is None:
+                    self.pl_tree.selection_set(items[0])
+                    self.pl_tree.focus(items[0])
+                    self.pl_tree.see(items[0])
+            self.set_status(f"Playlist zonder album art: {len(desired)} tracks; {errors} bestanden niet gecontroleerd.")
+        if self._cover_refresh_pending:
+            self.refresh_no_cover_playlist()
+
+    def update_no_cover_items(self, track_ids, has_cover):
+        with self.conn:
+            for tid in track_ids:
+                if has_cover:
+                    self.conn.execute("DELETE FROM playlist_items WHERE playlist_id=? AND track_id=?",
+                                      (self.no_cover_playlist_id, tid))
+                elif not self.conn.execute(
+                        "SELECT 1 FROM playlist_items WHERE playlist_id=? AND track_id=?",
+                        (self.no_cover_playlist_id, tid)).fetchone():
+                    self.conn.execute(
+                        "INSERT INTO playlist_items(playlist_id, pos, track_id) "
+                        "SELECT ?, COALESCE(MAX(pos), 0)+1, ? FROM playlist_items WHERE playlist_id=?",
+                        (self.no_cover_playlist_id, tid, self.no_cover_playlist_id))
+        if (self.current_playlist() or (None,))[0] == self.no_cover_playlist_id:
+            self.refresh_playlist_items()
+
     def refresh_playlists(self, select=None):
         self.playlists = self.conn.execute("SELECT id, name FROM playlists ORDER BY name COLLATE NOCASE").fetchall()
         self.pl_list.delete(0, "end")
@@ -1358,22 +1507,68 @@ class App(tk.Tk):
             for i, (pid, _) in enumerate(self.playlists):
                 if pid == select:
                     self.pl_list.selection_set(i)
-        self.refresh_playlist_items()
+        if (self.current_playlist() or (None,))[0] != self._displayed_playlist_id:
+            self.on_playlist_select()
+        else:
+            self.refresh_playlist_items()
 
     def current_playlist(self):
         sel = self.pl_list.curselection()
         return self.playlists[sel[0]] if sel else None
 
+    def on_playlist_select(self, event=None):
+        if self._confirming_track_switch:
+            return
+        pl = self.current_playlist()
+        playlist_id = pl[0] if pl else None
+        if playlist_id == self._displayed_playlist_id:
+            return
+        first = self.conn.execute(
+            "SELECT i.track_id FROM playlist_items i JOIN tracks t ON t.id=i.track_id "
+            "WHERE i.playlist_id=? ORDER BY i.pos LIMIT 1", (playlist_id,)).fetchone() if pl else None
+        first_track_id = first[0] if first else None
+        if first_track_id != self.detail_track_id:
+            if not self.confirm_detail_changes_discard():
+                self.pl_list.selection_clear(0, "end")
+                for i, (pid, _) in enumerate(self.playlists):
+                    if pid == self._displayed_playlist_id:
+                        self.pl_list.selection_set(i)
+                        break
+                return
+            self.clear_track_details()
+        self._displayed_playlist_id = playlist_id
+        self.refresh_playlist_items()
+        items = self.pl_tree.get_children()
+        if items:
+            self.pl_tree.selection_set(items[0])
+            self.pl_tree.focus(items[0])
+            self.pl_tree.see(items[0])
+
     def refresh_playlist_items(self):
+        selected = self.pl_tree.selection()
         self.pl_tree.delete(*self.pl_tree.get_children())
         pl = self.current_playlist()
         if not pl:
+            self.playlist_info.configure(text="Geen playlist geselecteerd")
             return
         rows = self.conn.execute(
             "SELECT i.id, t.artist, t.title, t.album, t.duration FROM playlist_items i "
             "JOIN tracks t ON t.id=i.track_id WHERE i.playlist_id=? ORDER BY i.pos", (pl[0],))
+        count = total_duration = unknown_duration = 0
         for iid, artist, title, album, dur in rows:
             self.pl_tree.insert("", "end", iid=str(iid), values=(artist, title, album, fmt_duration(dur)))
+            count += 1
+            if dur and dur > 0:
+                total_duration += dur
+            else:
+                unknown_duration += 1
+        info = f"Tracks: {count}   |   Totale speelduur: {sonos_time_string(total_duration)}"
+        if unknown_duration:
+            info += f" ({unknown_duration} met onbekende duur)"
+        self.playlist_info.configure(text=info)
+        selected = [iid for iid in selected if self.pl_tree.exists(iid)]
+        if selected:
+            self.pl_tree.selection_set(selected)
 
     def ask_name(self, title, initial=""):
         dialog = PlaylistChooser(self, [])
@@ -1400,6 +1595,9 @@ class App(tk.Tk):
         pl = self.current_playlist()
         if not pl:
             return
+        if pl[0] == self.no_cover_playlist_id:
+            messagebox.showinfo("MP3 Manager", "Deze automatische playlist kan niet worden hernoemd.")
+            return
         name = self.ask_name("Playlist hernoemen", pl[1])
         if name:
             try:
@@ -1411,7 +1609,13 @@ class App(tk.Tk):
 
     def delete_playlist(self):
         pl = self.current_playlist()
+        if pl and pl[0] == self.no_cover_playlist_id:
+            messagebox.showinfo("MP3 Manager", "Deze automatische playlist kan niet worden verwijderd.")
+            return
         if pl and messagebox.askyesno("MP3 Manager", f"Playlist '{pl[1]}' verwijderen?"):
+            if not self.confirm_detail_changes_discard():
+                return
+            self.clear_track_details()
             self.conn.execute("DELETE FROM playlist_items WHERE playlist_id=?", (pl[0],))
             self.conn.execute("DELETE FROM imported_playlists WHERE playlist_id=?", (pl[0],))
             self.conn.execute("DELETE FROM playlists WHERE id=?", (pl[0],))
@@ -1430,6 +1634,9 @@ class App(tk.Tk):
         if not dialog.result:
             return
         pid = self.create_playlist(dialog.result)
+        if pid == self.no_cover_playlist_id:
+            messagebox.showinfo("MP3 Manager", "De automatische playlist wordt automatisch gevuld.")
+            return
         pos = self.conn.execute("SELECT COALESCE(MAX(pos), 0) FROM playlist_items WHERE playlist_id=?",
                                 (pid,)).fetchone()[0]
         self.conn.executemany("INSERT INTO playlist_items(playlist_id, pos, track_id) VALUES(?,?,?)",
@@ -1439,6 +1646,9 @@ class App(tk.Tk):
         self.set_status(f"{len(ids)} nummer(s) toegevoegd aan '{dialog.result}'.")
 
     def remove_items(self):
+        if (self.current_playlist() or (None,))[0] == self.no_cover_playlist_id:
+            messagebox.showinfo("MP3 Manager", "De automatische playlist wordt automatisch bijgewerkt.")
+            return
         sel = self.pl_tree.selection()
         if sel:
             self.conn.executemany("DELETE FROM playlist_items WHERE id=?", [(int(i),) for i in sel])
@@ -1447,6 +1657,9 @@ class App(tk.Tk):
 
     def move_item(self, direction):
         pl = self.current_playlist()
+        if pl and pl[0] == self.no_cover_playlist_id:
+            messagebox.showinfo("MP3 Manager", "De automatische playlist wordt automatisch bijgewerkt.")
+            return
         sel = [int(i) for i in self.pl_tree.selection()]
         if not pl or not sel:
             return
