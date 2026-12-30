@@ -543,6 +543,7 @@ class TagDialog(tk.Toplevel):
 class PlaylistChooser(tk.Toplevel):
     def __init__(self, parent, names):
         super().__init__(parent)
+        self.withdraw()
         self.title("Toevoegen aan playlist")
         self.transient(parent)
         self.result = None
@@ -558,6 +559,11 @@ class PlaylistChooser(tk.Toplevel):
         ttk.Button(row, text="OK", command=self.ok).pack(side="left")
         ttk.Button(row, text="Annuleren", command=self.destroy).pack(side="left", padx=(8, 0))
         self.bind("<Return>", lambda e: self.ok())
+        self.update_idletasks()
+        x = parent.winfo_x() + (parent.winfo_width() - self.winfo_reqwidth()) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - self.winfo_reqheight()) // 2
+        self.geometry(f"+{x}+{y}")
+        self.deiconify()
         self.grab_set()
         self.box.focus_set()
 
@@ -747,12 +753,16 @@ class App(tk.Tk):
         right = ttk.Frame(paned)
         self.playlist_info = ttk.Label(right, text="Geen playlist geselecteerd", anchor="w")
         self.playlist_info.pack(side="top", fill="x", pady=(0, 4))
-        cols = ("artist", "title", "album", "duration")
+        self.pl_sort_key = None
+        self.pl_sort_desc = False
+        self.pl_sort_headers = (("position", "Positie", 70), ("title", "Titel", 280),
+                                ("duration", "Duur", 70), ("artist", "Artiest", 200),
+                                ("album", "Album", 200), ("year", "Jaar", 70))
+        cols = tuple(key for key, _, _ in self.pl_sort_headers)
         self.pl_tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="extended")
-        for key, head, w in (("artist", "Artiest", 200), ("title", "Titel", 280),
-                             ("album", "Album", 200), ("duration", "Duur", 60)):
-            self.pl_tree.heading(key, text=head)
-            self.pl_tree.column(key, width=w, anchor="w")
+        for key, head, width in self.pl_sort_headers:
+            self.pl_tree.heading(key, text=head, command=lambda k=key: self.sort_playlist_items(k))
+            self.pl_tree.column(key, width=width, anchor="e" if key in ("year", "duration") else "w")
         sb = ttk.Scrollbar(right, command=self.pl_tree.yview)
         self.pl_tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -763,6 +773,7 @@ class App(tk.Tk):
         row.pack(fill="x", side="bottom", pady=4, before=self.pl_tree)
         for text, cmd in (("Omhoog", lambda: self.move_item(-1)), ("Omlaag", lambda: self.move_item(1)),
                           ("Verwijder uit lijst", self.remove_items),
+                          ("Toevoegen aan playlist...", self.add_playlist_items_to_playlist),
                           ("Exporteer M3U...", self.export_m3u),
                           ("Afspelen op Sonos", self.play_playlist),
                           ("Willekeurig afspelen", self.shuffle_playlist)):
@@ -1552,11 +1563,12 @@ class App(tk.Tk):
             self.playlist_info.configure(text="Geen playlist geselecteerd")
             return
         rows = self.conn.execute(
-            "SELECT i.id, t.artist, t.title, t.album, t.duration FROM playlist_items i "
+            "SELECT i.id, t.title, t.artist, t.album, t.year, t.duration FROM playlist_items i "
             "JOIN tracks t ON t.id=i.track_id WHERE i.playlist_id=? ORDER BY i.pos", (pl[0],))
         count = total_duration = unknown_duration = 0
-        for iid, artist, title, album, dur in rows:
-            self.pl_tree.insert("", "end", iid=str(iid), values=(artist, title, album, fmt_duration(dur)))
+        for position, (iid, title, artist, album, year, dur) in enumerate(rows, 1):
+            self.pl_tree.insert("", "end", iid=str(iid),
+                                values=(position, title, fmt_duration(dur), artist, album, year or ""))
             count += 1
             if dur and dur > 0:
                 total_duration += dur
@@ -1566,9 +1578,44 @@ class App(tk.Tk):
         if unknown_duration:
             info += f" ({unknown_duration} met onbekende duur)"
         self.playlist_info.configure(text=info)
+        self._apply_playlist_sort()
         selected = [iid for iid in selected if self.pl_tree.exists(iid)]
         if selected:
             self.pl_tree.selection_set(selected)
+
+    def sort_playlist_items(self, key):
+        if key == self.pl_sort_key:
+            self.pl_sort_desc = not self.pl_sort_desc
+        else:
+            self.pl_sort_key = key
+            self.pl_sort_desc = False
+        self._apply_playlist_sort()
+
+    def _apply_playlist_sort(self):
+        for key, heading, _ in self.pl_sort_headers:
+            marker = (" ▼" if self.pl_sort_desc else " ▲") if key == self.pl_sort_key else ""
+            self.pl_tree.heading(key, text=heading + marker)
+        if self.pl_sort_key is None:
+            return
+
+        def sort_value(item):
+            value = self.pl_tree.set(item, self.pl_sort_key)
+            if self.pl_sort_key in ("position", "year"):
+                try:
+                    return (0, int(value))
+                except ValueError:
+                    return (1, value.casefold())
+            if self.pl_sort_key == "duration":
+                try:
+                    minutes, seconds = value.split(":")
+                    return (0, int(minutes) * 60 + int(seconds))
+                except (ValueError, TypeError):
+                    return (1, -1)
+            return value.casefold()
+
+        items = sorted(self.pl_tree.get_children(""), key=sort_value, reverse=self.pl_sort_desc)
+        for index, item in enumerate(items):
+            self.pl_tree.move(item, "", index)
 
     def ask_name(self, title, initial=""):
         dialog = PlaylistChooser(self, [])
@@ -1623,13 +1670,29 @@ class App(tk.Tk):
             self.refresh_playlists()
 
     def add_to_playlist(self):
-        ids = [int(i) for i in self.tree.selection()]  # in schermvolgorde
-        ids = [i for i in (int(x) for x in self.tree.get_children()) if i in set(ids)]
+        selected = set(self.tree.selection())
+        ids = [int(i) for i in self.tree.get_children() if i in selected]
+        self.add_track_ids_to_playlist(ids)
+
+    def add_playlist_items_to_playlist(self):
+        source = self.current_playlist()
+        selected = set(self.pl_tree.selection())
+        if not source or not selected:
+            messagebox.showinfo("MP3 Manager", "Selecteer eerst nummers.")
+            return
+        tracks_by_item = {str(iid): tid for iid, tid in self.conn.execute(
+            "SELECT id, track_id FROM playlist_items WHERE playlist_id=?", (source[0],))}
+        ids = [tracks_by_item[iid] for iid in self.pl_tree.get_children()
+               if iid in selected and iid in tracks_by_item]
+        self.add_track_ids_to_playlist(ids, source_playlist_id=source[0])
+
+    def add_track_ids_to_playlist(self, ids, source_playlist_id=None):
         if not ids:
             messagebox.showinfo("MP3 Manager", "Selecteer eerst nummers.")
             return
         dialog = PlaylistChooser(self, [n for _, n in self.conn.execute(
-            "SELECT id, name FROM playlists ORDER BY name COLLATE NOCASE")])
+            "SELECT id, name FROM playlists WHERE id<>? AND id<>? ORDER BY name COLLATE NOCASE",
+            (self.no_cover_playlist_id, source_playlist_id if source_playlist_id is not None else -1))])
         self.wait_window(dialog)
         if not dialog.result:
             return
@@ -1637,12 +1700,15 @@ class App(tk.Tk):
         if pid == self.no_cover_playlist_id:
             messagebox.showinfo("MP3 Manager", "De automatische playlist wordt automatisch gevuld.")
             return
+        if pid == source_playlist_id:
+            messagebox.showinfo("MP3 Manager", "Kies een andere playlist.")
+            return
         pos = self.conn.execute("SELECT COALESCE(MAX(pos), 0) FROM playlist_items WHERE playlist_id=?",
                                 (pid,)).fetchone()[0]
         self.conn.executemany("INSERT INTO playlist_items(playlist_id, pos, track_id) VALUES(?,?,?)",
                               [(pid, pos + n + 1, t) for n, t in enumerate(ids)])
         self.conn.commit()
-        self.refresh_playlists(pid)
+        self.refresh_playlists(source_playlist_id if source_playlist_id is not None else pid)
         self.set_status(f"{len(ids)} nummer(s) toegevoegd aan '{dialog.result}'.")
 
     def remove_items(self):
@@ -1674,8 +1740,10 @@ class App(tk.Tk):
                 if idx < len(order) - 1 and order[idx + 1] not in sel:
                     order[idx + 1], order[idx] = order[idx], order[idx + 1]
         self.conn.executemany("UPDATE playlist_items SET pos=? WHERE id=?",
-                              [(n, i) for n, i in enumerate(order)])
+                              [(n, i) for n, i in enumerate(order, 1)])
         self.conn.commit()
+        self.pl_sort_key = None
+        self.pl_sort_desc = False
         self.refresh_playlist_items()
         self.pl_tree.selection_set([str(i) for i in sel])
 
