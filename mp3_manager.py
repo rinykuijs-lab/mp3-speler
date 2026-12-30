@@ -625,11 +625,7 @@ class App(tk.Tk):
 
         bottom = ttk.Frame(parent)
         bottom.pack(fill="x", side="bottom", pady=4, before=paned)
-        ttk.Button(bottom, text="Tags bewerken...", command=self.edit_tags).pack(side="left")
-        ttk.Button(bottom, text="Album art kiezen...", command=self.choose_cover).pack(side="left", padx=6)
-        ttk.Button(bottom, text="Album art plakken", command=self.paste_cover).pack(side="left", padx=(0, 6))
-        ttk.Button(bottom, text="Album art verwijderen", command=self.remove_cover).pack(side="left")
-        ttk.Button(bottom, text="Toevoegen aan playlist...", command=self.add_to_playlist).pack(side="left", padx=6)
+        ttk.Button(bottom, text="Toevoegen aan playlist...", command=self.add_to_playlist).pack(side="left")
         ttk.Button(bottom, text="Afspelen op Sonos", command=self.play_library).pack(side="left")
         ttk.Button(bottom, text="Willekeurig afspelen", command=self.shuffle_library).pack(side="left", padx=6)
 
@@ -688,7 +684,8 @@ class App(tk.Tk):
             self.pl_tree.column(key, width=w, anchor="w")
         sb = ttk.Scrollbar(right, command=self.pl_tree.yview)
         self.pl_tree.configure(yscrollcommand=sb.set)
-        self.pl_tree.pack(side="top", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.pl_tree.pack(side="left", fill="both", expand=True)
         self.pl_tree.bind("<Double-1>", lambda e: self.play_playlist())
         self.pl_tree.bind("<<TreeviewSelect>>", self.preview_selected_playlist_track)
         row = ttk.Frame(right)
