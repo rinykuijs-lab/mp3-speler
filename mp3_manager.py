@@ -46,8 +46,14 @@ TAG_FIELDS = [("artist", "Artiest"), ("album", "Album"), ("albumartist", "Albuma
 
 
 # ----------------------------------------------------------------- database
+def compare_artist_names(left, right):
+    left, right = left.casefold(), right.casefold()
+    return (left > right) - (left < right)
+
+
 def connect():
     conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.create_collation("ARTIST_NOCASE", compare_artist_names)
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS tracks(
         id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, mtime REAL,
@@ -817,7 +823,7 @@ class App(tk.Tk):
         self.artist_nodes["all"] = None
         if self.browse_mode.get() == "Albums":
             rows = self.conn.execute(
-                "SELECT album, CASE WHEN COUNT(DISTINCT NULLIF(TRIM(artist),'')) > 1 "
+                "SELECT album, CASE WHEN COUNT(DISTINCT NULLIF(TRIM(artist),'') COLLATE ARTIST_NOCASE) > 1 "
                 "THEN 'Diversen' ELSE COALESCE(MAX(NULLIF(TRIM(artist),'')), ?) END, COUNT(*) "
                 "FROM tracks WHERE TRIM(COALESCE(album,'')) <> '' AND LOWER(TRIM(album)) <> LOWER(?) "
                 "GROUP BY album ORDER BY album COLLATE NOCASE", (UNKNOWN, UNKNOWN))
@@ -828,7 +834,9 @@ class App(tk.Tk):
                                        text=f"{album} ({artist}) ({n})")
         else:
             rows = self.conn.execute(
-                "SELECT artist, COUNT(*) FROM tracks GROUP BY artist ORDER BY artist COLLATE NOCASE")
+                "SELECT MIN(COALESCE(artist,'') COLLATE BINARY), COUNT(*) FROM tracks "
+                "GROUP BY COALESCE(artist,'') COLLATE ARTIST_NOCASE "
+                "ORDER BY COALESCE(artist,'') COLLATE ARTIST_NOCASE")
             for i, (artist, n) in enumerate(rows):
                 iid = f"a{i}"
                 self.artist_nodes[iid] = (artist, None)
@@ -837,20 +845,20 @@ class App(tk.Tk):
         self.filter = None
         if preserve_filter:
             for iid, node_filter in list(self.artist_nodes.items()):
-                if node_filter == previous_filter:
+                if self.artist_filters_equal(node_filter, previous_filter):
                     self.filter = node_filter
                     self.artist_tree.selection_set(iid)
                     self.artist_tree.focus(iid)
                     break
                 if (previous_filter and previous_filter[0] is not None
                         and previous_filter[1] is not None
-                        and node_filter == (previous_filter[0], None)):
+                        and self.artist_filters_equal(node_filter, (previous_filter[0], None))):
                     self.artist_tree.focus(iid)
                     self.on_artist_open(None)
                     self.artist_tree.item(iid, open=True)
                     for child in self.artist_tree.get_children(iid):
-                        if self.artist_nodes.get(child) == previous_filter:
-                            self.filter = previous_filter
+                        if self.artist_filters_equal(self.artist_nodes.get(child), previous_filter):
+                            self.filter = self.artist_nodes[child]
                             self.artist_tree.selection_set(child)
                             self.artist_tree.focus(child)
                             break
@@ -863,6 +871,16 @@ class App(tk.Tk):
             self.artist_tree.focus("all")
         self._selected_artist_iid = self.artist_tree.selection()[0]
 
+    @staticmethod
+    def artist_filters_equal(left, right):
+        if left is None or right is None:
+            return left is right
+        left_artist, left_album = left
+        right_artist, right_album = right
+        same_artist = (left_artist is right_artist if left_artist is None or right_artist is None
+                       else left_artist.casefold() == right_artist.casefold())
+        return same_artist and left_album == right_album
+
     def on_artist_open(self, event):
         iid = self.artist_tree.focus()
         children = self.artist_tree.get_children(iid)
@@ -870,7 +888,7 @@ class App(tk.Tk):
             self.artist_tree.delete(children[0])
             artist = self.artist_nodes[iid][0]
             for j, (album, n) in enumerate(self.conn.execute(
-                    "SELECT album, COUNT(*) FROM tracks WHERE artist=? "
+                    "SELECT album, COUNT(*) FROM tracks WHERE COALESCE(artist,'') = ? COLLATE ARTIST_NOCASE "
                     "AND TRIM(COALESCE(album,'')) <> '' AND LOWER(TRIM(album)) <> LOWER(?) "
                     "GROUP BY album ORDER BY album COLLATE NOCASE", (artist, UNKNOWN))):
                 cid = f"{iid}_{j}"
@@ -919,7 +937,7 @@ class App(tk.Tk):
         where, args = [], []
         if self.filter:
             if self.filter[0] is not None:
-                where.append("artist=?")
+                where.append("COALESCE(artist,'') = ? COLLATE ARTIST_NOCASE")
                 args.append(self.filter[0])
             if self.filter[1] is not None:
                 where.append("album=?")
